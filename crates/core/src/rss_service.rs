@@ -231,6 +231,7 @@ impl RssSubscriptionService {
                     pub_date: it.pub_date,
                     pub_date_text: it.pub_date_text,
                     tags: it.tags,
+                    authors: it.authors,
                     fetched_at: now,
                     status: RssItemStatus::New,
                     task_url: String::new(),
@@ -394,6 +395,51 @@ impl RssSubscriptionService {
         Ok(outcome)
     }
 
+    pub async fn dispatch_watch_item(
+        &self,
+        source_id: &str,
+        guid: &str,
+        save_dir_override: Option<String>,
+        auto_scrape_override: Option<bool>,
+        cancel: CancellationToken,
+    ) -> CoreResult<EnqueueOutcome> {
+        let mut source = self
+            .sources
+            .lock()
+            .await
+            .get(source_id.trim())
+            .cloned()
+            .ok_or_else(|| CoreError::msg("关联的订阅源不存在"))?;
+        if let Some(dir) = save_dir_override.filter(|s| !s.trim().is_empty()) {
+            source.save_dir = dir;
+        }
+        if let Some(auto_scrape) = auto_scrape_override {
+            source.auto_scrape = auto_scrape;
+        }
+
+        let mut items = self.store.load_rss_items(&source.id)?;
+        let Some(pos) = items.iter().position(|it| it.guid == guid) else {
+            return Err(CoreError::msg("未找到对应的订阅条目"));
+        };
+        let mut target = items[pos].clone();
+        let outcome = self
+            .dispatch_download(&source, &mut target, &cancel)
+            .await?;
+        items[pos] = target;
+        self.store.replace_rss_items(&source.id, &items)?;
+        let counts = self.store.compute_rss_counts(&source.id)?;
+        {
+            let mut map = self.sources.lock().await;
+            if let Some(s) = map.get_mut(&source.id) {
+                s.total_count = counts.all;
+                s.unread_count = counts.new;
+                let _ = self.store.save_rss_source(s);
+            }
+        }
+        self.notify_change().await;
+        Ok(outcome)
+    }
+
     pub async fn refresh_source(
         &self,
         id: &str,
@@ -499,6 +545,9 @@ impl RssSubscriptionService {
                     if !raw.tags.is_empty() {
                         old.tags = raw.tags;
                     }
+                    if !raw.authors.is_empty() {
+                        old.authors = raw.authors;
+                    }
                     merged.push(old);
                 } else {
                     let episode_key = extract_episode_key(&raw.title);
@@ -512,6 +561,7 @@ impl RssSubscriptionService {
                         pub_date: raw.pub_date,
                         pub_date_text: raw.pub_date_text,
                         tags: raw.tags,
+                        authors: raw.authors,
                         fetched_at: now,
                         status: RssItemStatus::New,
                         task_url: String::new(),
@@ -528,6 +578,10 @@ impl RssSubscriptionService {
             }
 
             let added_count = new_indices.len();
+            let newly_added_guids: HashSet<String> = new_indices
+                .iter()
+                .map(|&idx| merged[idx].guid.clone())
+                .collect();
             let mut auto_queued = 0usize;
 
             if !source.auto_download {
@@ -638,6 +692,22 @@ impl RssSubscriptionService {
             }
 
             self.store.replace_rss_items(id, &merged)?;
+            if !newly_added_guids.is_empty() {
+                let newly_added_items: Vec<RssFeedItem> = merged
+                    .iter()
+                    .filter(|it| newly_added_guids.contains(&it.guid))
+                    .cloned()
+                    .collect();
+                let watch_queued = crate::watch_service::dispatch_auto_follow_for_source(
+                    self,
+                    &self.store,
+                    &source,
+                    &newly_added_items,
+                    &combined,
+                )
+                .await;
+                auto_queued += watch_queued;
+            }
             let counts = self.store.compute_rss_counts(id)?;
             source.last_success_at = now_ms();
             source.last_error.clear();

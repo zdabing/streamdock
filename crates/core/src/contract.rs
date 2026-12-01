@@ -879,6 +879,8 @@ pub struct RssFeedItem {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
     pub fetched_at: i64,
     #[serde(default)]
     pub status: RssItemStatus,
@@ -962,6 +964,189 @@ pub struct RssRefreshResult {
     pub added: usize,
     pub auto_queued: usize,
     pub total_items: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatchKind {
+    #[default]
+    Author,
+    Keyword,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatchMatchLogic {
+    #[default]
+    Any,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchMode {
+    #[default]
+    FollowNew,
+    Backfill,
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchSubscription {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: WatchKind,
+    #[serde(default)]
+    pub terms: Vec<String>,
+    #[serde(default)]
+    pub match_logic: WatchMatchLogic,
+    #[serde(default)]
+    pub mode: WatchMode,
+    #[serde(default = "default_true_watch")]
+    pub auto_download: bool,
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    #[serde(default)]
+    pub scan_dirs: Vec<String>,
+    #[serde(default = "default_watch_score")]
+    pub min_match_score: u32,
+    #[serde(default)]
+    pub include_pattern: String,
+    #[serde(default)]
+    pub exclude_pattern: String,
+    #[serde(default)]
+    pub save_dir: String,
+    #[serde(default = "default_true_watch")]
+    pub auto_scrape: bool,
+    #[serde(default = "default_true_watch")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub baseline_at: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_check_at: i64,
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub matched_count: usize,
+    #[serde(default)]
+    pub missing_count: usize,
+}
+
+fn default_true_watch() -> bool {
+    true
+}
+
+fn default_watch_score() -> u32 {
+    75
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchSubscriptionInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<WatchKind>,
+    #[serde(default)]
+    pub terms: Option<Vec<String>>,
+    #[serde(default)]
+    pub match_logic: Option<WatchMatchLogic>,
+    #[serde(default)]
+    pub mode: Option<WatchMode>,
+    #[serde(default)]
+    pub auto_download: Option<bool>,
+    #[serde(default)]
+    pub source_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub scan_dirs: Option<Vec<String>>,
+    #[serde(default)]
+    pub min_match_score: Option<u32>,
+    #[serde(default)]
+    pub include_pattern: Option<String>,
+    #[serde(default)]
+    pub exclude_pattern: Option<String>,
+    #[serde(default)]
+    pub save_dir: Option<String>,
+    #[serde(default)]
+    pub auto_scrape: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchAuthorCandidate {
+    pub name: String,
+    pub count: usize,
+    pub source_ids: Vec<String>,
+    pub source_names: Vec<String>,
+    pub latest_pub_date: i64,
+    pub sample_titles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchAuditStatus {
+    Missing,
+    MaybeOwned,
+    Downloading,
+    Owned,
+    Ignored,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchAuditItem {
+    pub guid: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub title: String,
+    pub link: String,
+    pub enclosure_url: String,
+    pub enclosure_length: u64,
+    pub pub_date: i64,
+    pub pub_date_text: String,
+    pub authors: Vec<String>,
+    pub tags: Vec<String>,
+    pub episode_key: String,
+    pub status: WatchAuditStatus,
+    pub match_score: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchAuditResult {
+    pub subscription_id: String,
+    pub total: usize,
+    pub owned: usize,
+    pub maybe_owned: usize,
+    pub downloading: usize,
+    pub missing: usize,
+    pub ignored: usize,
+    pub completeness_pct: u32,
+    pub audited_at: i64,
+    pub items: Vec<WatchAuditItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchActionResult {
+    pub queued: usize,
+    pub skipped: usize,
+    pub updated: usize,
+    pub errors: Vec<RssActionErrorItem>,
 }
 
 // Note: ScrapePreviewItem uses `match` in TS (`match?: ScrapeCandidate`).

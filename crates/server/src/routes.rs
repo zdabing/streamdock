@@ -205,6 +205,27 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/rss/sources/{id}/mark-all-read",
             post(handle_rss_mark_all_read),
         )
+        .route(
+            "/watch/subscriptions",
+            get(handle_list_watch_subscriptions).post(handle_create_watch_subscription),
+        )
+        .route(
+            "/watch/subscriptions/{id}",
+            post(handle_update_watch_subscription),
+        )
+        .route(
+            "/watch/subscriptions/{id}/delete",
+            post(handle_delete_watch_subscription),
+        )
+        .route(
+            "/watch/subscriptions/{id}/audit",
+            post(handle_audit_watch_subscription),
+        )
+        .route(
+            "/watch/subscriptions/{id}/actions",
+            post(handle_watch_actions),
+        )
+        .route("/watch/authors", get(handle_search_watch_authors))
         .route("/config", get(handle_get_config).post(handle_set_config))
         .route("/tasks", get(handle_get_tasks))
         .route("/segments", get(handle_get_segments))
@@ -1386,6 +1407,139 @@ async fn handle_rss_mark_all_read(
         "message": format!("已将 {updated} 条新条目设为已忽略"),
         "data": { "updated": updated, "source": source }
     })))
+}
+
+async fn handle_list_watch_subscriptions(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let list = state.store.list_watch_subscriptions()?;
+    Ok(Json(json!({ "code": 0, "data": list })))
+}
+
+async fn handle_create_watch_subscription(
+    State(state): State<Arc<ServerState>>,
+    Json(input): Json<streamdock_core::contract::WatchSubscriptionInput>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let created = streamdock_core::watch_service::create_subscription(&state.store, input)?;
+    state.broadcast_watch_subscriptions();
+    Ok(Json(
+        json!({ "code": 0, "message": "已添加追更订阅", "data": created }),
+    ))
+}
+
+async fn handle_update_watch_subscription(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(input): Json<streamdock_core::contract::WatchSubscriptionInput>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let updated = streamdock_core::watch_service::update_subscription(&state.store, &id, input)?;
+    state.broadcast_watch_subscriptions();
+    Ok(Json(
+        json!({ "code": 0, "message": "已保存追更设置", "data": updated }),
+    ))
+}
+
+async fn handle_delete_watch_subscription(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let removed = state.store.delete_watch_subscription(id.trim())?;
+    if !removed {
+        return Err(AppError::not_found("追更订阅不存在"));
+    }
+    state.broadcast_watch_subscriptions();
+    Ok(Json(json!({ "code": 0, "message": "已删除追更订阅" })))
+}
+
+#[derive(serde::Deserialize)]
+struct WatchAuthorQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn handle_search_watch_authors(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<WatchAuthorQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let sources = state.rss_service.list_sources().await;
+    let store = state.store.clone();
+    let q = query.q;
+    let limit = query.limit.unwrap_or(30);
+    let data = tokio::task::spawn_blocking(move || {
+        streamdock_core::watch_service::search_authors(&store, &sources, &q, limit)
+    })
+    .await
+    .map_err(|e| AppError::bad_request(e.to_string()))??;
+    Ok(Json(json!({ "code": 0, "data": data })))
+}
+
+async fn handle_audit_watch_subscription(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let sources = state.rss_service.list_sources().await;
+    let store = state.store.clone();
+    let sub_id = id.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        streamdock_core::watch_service::audit_subscription(&store, &sources, &sub_id)
+    })
+    .await
+    .map_err(|e| AppError::bad_request(e.to_string()))??;
+    state.broadcast_watch_subscriptions();
+    Ok(Json(json!({ "code": 0, "data": data })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchActionItemPayload {
+    source_id: String,
+    guid: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchActionBody {
+    action: String,
+    #[serde(default)]
+    items: Vec<WatchActionItemPayload>,
+}
+
+async fn handle_watch_actions(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<WatchActionBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let guard = ExtractionGuard::acquire(&state).await?;
+    let pairs: Vec<(String, String)> = body
+        .items
+        .into_iter()
+        .map(|it| (it.source_id, it.guid))
+        .collect();
+    let data = streamdock_core::watch_service::act_on_watch_items(
+        &state.rss_service,
+        &state.store,
+        &id,
+        &pairs,
+        &body.action,
+        guard.token.clone(),
+    )
+    .await?;
+    let message = if body.action == "download" {
+        format!(
+            "已加入 {} 个补全下载{}",
+            data.queued,
+            if data.errors.is_empty() {
+                String::new()
+            } else {
+                format!("，失败 {} 个", data.errors.len())
+            }
+        )
+    } else {
+        format!("已更新 {} 条追更状态", data.updated)
+    };
+    Ok(Json(json!({ "code": 0, "message": message, "data": data })))
 }
 
 async fn handle_get_config(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {

@@ -3,6 +3,7 @@ use crate::contract::{
     RssSourceMode, ScrapeConfig, ScrapeDataSource, ScrapeFolderTemplate, ScrapeItemOutcome,
     ScrapeJobSnapshot, ScrapeJobStatus, ScrapeMode, ScrapePosterCrop, ScrapeRunRequest,
     ScrapeSourceType, ScrapeTransferMode, ServerConfig, TaskItem, TaskScrapeStatus, TaskStatus,
+    WatchSubscription,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::http::{decode_b64_utf8, format_headers_str};
@@ -716,6 +717,22 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_rss_items_query
                 ON rss_items(source_id, status, pub_date DESC, fetched_at DESC, position ASC);
+
+            CREATE TABLE IF NOT EXISTS watch_subscriptions (
+                id TEXT PRIMARY KEY,
+                position INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watch_overrides (
+                subscription_id TEXT NOT NULL,
+                guid TEXT NOT NULL,
+                action TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (subscription_id, guid),
+                FOREIGN KEY (subscription_id) REFERENCES watch_subscriptions(id) ON DELETE CASCADE
+            );
             ",
         )?;
 
@@ -1172,9 +1189,12 @@ impl Store {
             )?;
             for (pos, it) in items.iter().enumerate() {
                 let tags_text = it.tags.join(" ");
-                let search_text =
-                    format!("{} {} {} {}", it.title, it.link, tags_text, it.episode_key)
-                        .to_lowercase();
+                let authors_text = it.authors.join(" ");
+                let search_text = format!(
+                    "{} {} {} {} {}",
+                    it.title, it.link, tags_text, authors_text, it.episode_key
+                )
+                .to_lowercase();
                 let json = serde_json::to_string(it)?;
                 stmt.execute(params![
                     source_id,
@@ -1303,6 +1323,120 @@ impl Store {
             counts,
             items,
         })
+    }
+
+    pub fn load_all_rss_items(&self, source_ids: &[String]) -> CoreResult<Vec<RssFeedItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if source_ids.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM rss_items ORDER BY pub_date DESC, fetched_at DESC, position ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(item) = serde_json::from_str::<RssFeedItem>(&row?) {
+                    out.push(item);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM rss_items WHERE source_id = ?1 ORDER BY pub_date DESC, fetched_at DESC, position ASC",
+            )?;
+            for sid in source_ids {
+                let rows = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    if let Ok(item) = serde_json::from_str::<RssFeedItem>(&row?) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_watch_subscriptions(&self) -> CoreResult<Vec<WatchSubscription>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM watch_subscriptions ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(sub) = serde_json::from_str::<WatchSubscription>(&row?) {
+                out.push(sub);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_watch_subscription(&self, id: &str) -> CoreResult<Option<WatchSubscription>> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM watch_subscriptions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn save_watch_subscription(&self, sub: &WatchSubscription) -> CoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(sub)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_subscriptions(id, position, enabled, payload_json) VALUES (?1, ?2, ?3, ?4)",
+            params![sub.id, sub.position, i64::from(sub.enabled), json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_watch_subscription(&self, id: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM watch_subscriptions WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn list_watch_overrides(
+        &self,
+        subscription_id: &str,
+    ) -> CoreResult<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT guid, action FROM watch_overrides WHERE subscription_id = ?1")?;
+        let rows = stmt.query_map(params![subscription_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (guid, action) = row?;
+            out.insert(guid, action);
+        }
+        Ok(out)
+    }
+
+    pub fn set_watch_override(
+        &self,
+        subscription_id: &str,
+        guid: &str,
+        action: &str,
+        updated_at: i64,
+    ) -> CoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_overrides(subscription_id, guid, action, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![subscription_id, guid, action, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_watch_override(&self, subscription_id: &str, guid: &str) -> CoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM watch_overrides WHERE subscription_id = ?1 AND guid = ?2",
+            params![subscription_id, guid],
+        )?;
+        Ok(())
     }
 }
 

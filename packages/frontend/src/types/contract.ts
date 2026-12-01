@@ -372,6 +372,7 @@ export interface RssFeedItem {
   pubDate: number;
   pubDateText: string;
   tags: string[];
+  authors?: string[];
   fetchedAt: number;
   status: RssItemStatus;
   taskUrl: string;
@@ -421,4 +422,93 @@ export interface RssRefreshResult {
   added: number;
   autoQueued: number;
   totalItems: number;
+}
+export type WatchKind = 'author' | 'keyword';
+export type WatchMatchLogic = 'any' | 'all';
+export type WatchMode = 'follow_new' | 'backfill' | 'both';
+export type WatchAuditStatus = 'missing' | 'maybe_owned' | 'downloading' | 'owned' | 'ignored';
+export interface WatchSubscription {
+  id: string;
+  name: string;
+  kind: WatchKind;
+  terms: string[];
+  matchLogic: WatchMatchLogic;
+  mode: WatchMode;
+  autoDownload: boolean;
+  sourceIds: string[];
+  scanDirs: string[];
+  minMatchScore: number;
+  includePattern: string;
+  excludePattern: string;
+  saveDir: string;
+  autoScrape: boolean;
+  enabled: boolean;
+  baselineAt: number;
+  createdAt: number;
+  lastCheckAt: number;
+  position: number;
+  matchedCount: number;
+  missingCount: number;
+}
+export interface WatchSubscriptionInput {
+  id?: string;
+  name?: string;
+  kind?: WatchKind;
+  terms?: string[];
+  matchLogic?: WatchMatchLogic;
+  mode?: WatchMode;
+  autoDownload?: boolean;
+  sourceIds?: string[];
+  scanDirs?: string[];
+  minMatchScore?: number;
+  includePattern?: string;
+  excludePattern?: string;
+  saveDir?: string;
+  autoScrape?: boolean;
+  enabled?: boolean;
+}
+export interface WatchAuthorCandidate {
+  name: string;
+  count: number;
+  sourceIds: string[];
+  sourceNames: string[];
+  latestPubDate: number;
+  sampleTitles: string[];
+}
+export interface WatchAuditItem {
+  guid: string;
+  sourceId: string;
+  sourceName: string;
+  title: string;
+  link: string;
+  enclosureUrl: string;
+  enclosureLength: number;
+  pubDate: number;
+  pubDateText: string;
+  authors: string[];
+  tags: string[];
+  episodeKey: string;
+  status: WatchAuditStatus;
+  matchScore: number;
+  matchReason?: string;
+  localPath?: string;
+  taskUrl?: string;
+}
+export interface WatchAuditResult {
+  subscriptionId: string;
+  total: number;
+  owned: number;
+  maybeOwned: number;
+  downloading: number;
+  missing: number;
+  ignored: number;
+  completenessPct: number;
+  auditedAt: number;
+  items: WatchAuditItem[];
+}
+export interface WatchActionResult {
+  queued: number;
+  skipped: number;
+  updated: number;
+  errors: { guid: string; message: string }[];
 }

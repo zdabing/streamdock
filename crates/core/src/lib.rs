@@ -18,6 +18,7 @@ pub mod scraper;
 pub mod signed_hls_proxy;
 pub mod store;
 pub mod video_parser;
+pub mod watch_service;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

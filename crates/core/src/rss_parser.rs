@@ -34,6 +34,7 @@ pub struct ParsedFeedItem {
     pub pub_date: i64,
     pub pub_date_text: String,
     pub tags: Vec<String>,
+    pub authors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +250,60 @@ fn extract_tags_from_block(block: &str, description: &str) -> Vec<String> {
     out
 }
 
+fn extract_authors_from_block(block: &str, title: &str, description: &str) -> Vec<String> {
+    static CREATOR_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<(?:dc:creator|creator|itunes:author)\b[^>]*>([\s\S]*?)</(?:dc:creator|creator|itunes:author)>").unwrap()
+    });
+    static AUTHOR_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<author\b[^>]*>([\s\S]*?)</author>").unwrap());
+    static NAME_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<name\b[^>]*>([\s\S]*?)</name>").unwrap());
+    static TAG_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+    static SPLIT_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[,，、;/|]+").unwrap());
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_author = |raw: &str, out: &mut Vec<String>| {
+        let decoded = decode_xml_entities(&strip_cdata(raw));
+        let stripped = TAG_STRIP_RX.replace_all(&decoded, " ");
+        for part in SPLIT_RX.split(&stripped) {
+            let clean = part.trim().trim_start_matches('@').trim();
+            let len = clean.chars().count();
+            if len < 2 || len > 40 || clean.contains("://") {
+                continue;
+            }
+            let key = clean.to_lowercase();
+            if seen.insert(key) {
+                out.push(clean.to_string());
+            }
+        }
+    };
+
+    for caps in CREATOR_RX.captures_iter(block) {
+        push_author(&caps[1], &mut out);
+    }
+    for caps in AUTHOR_RX.captures_iter(block) {
+        let inner = &caps[1];
+        if let Some(name_cap) = NAME_RX.captures(inner) {
+            push_author(&name_cap[1], &mut out);
+        } else {
+            push_author(inner, &mut out);
+        }
+    }
+    for actor in crate::scraper::detail::extract_actors_from_text(title) {
+        push_author(&actor, &mut out);
+    }
+    if out.is_empty() && !description.is_empty() {
+        let plain_desc = decode_xml_entities(&TAG_STRIP_RX.replace_all(description, " "));
+        for actor in crate::scraper::detail::extract_actors_from_text(&plain_desc) {
+            push_author(&actor, &mut out);
+        }
+    }
+
+    out.truncate(10);
+    out
+}
+
 fn matches_item_pattern(url: &str, item_pattern: &str) -> bool {
     let p = item_pattern.trim().to_lowercase();
     p.is_empty() || url.to_lowercase().contains(&p)
@@ -443,15 +498,22 @@ pub fn parse_rss_or_atom_feed(xml: &str, feed_url: &str, item_pattern: &str) -> 
             continue;
         }
 
+        let final_title = if title.is_empty() {
+            guid.clone()
+        } else {
+            title
+        };
+        let authors = extract_authors_from_block(block, &final_title, &description);
         items.push(ParsedFeedItem {
-            guid: guid.clone(),
-            title: if title.is_empty() { guid } else { title },
+            guid,
+            title: final_title,
             link: page_url,
             enclosure_url,
             enclosure_length,
             pub_date: parse_pub_date(&pub_date_text),
             pub_date_text,
             tags: extract_tags_from_block(block, &description),
+            authors,
         });
 
         if items.len() >= MAX_ITEMS_PER_SOURCE {
@@ -575,19 +637,22 @@ pub fn parse_html_feed(
             String::new()
         };
 
+        let final_title = if title.is_empty() {
+            href.clone()
+        } else {
+            title
+        };
+        let authors = crate::scraper::detail::extract_actors_from_text(&final_title);
         items.push(ParsedFeedItem {
             guid: href.clone(),
-            title: if title.is_empty() {
-                href.clone()
-            } else {
-                title
-            },
+            title: final_title,
             link: href,
             enclosure_url: direct_media,
             enclosure_length: 0,
             pub_date: 0,
             pub_date_text: String::new(),
             tags: Vec::new(),
+            authors,
         });
 
         if items.len() >= MAX_ITEMS_PER_SOURCE {

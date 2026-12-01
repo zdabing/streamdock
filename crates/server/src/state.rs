@@ -474,6 +474,12 @@ impl ServerState {
         self.send_ws_json("rssSources", &sources);
     }
 
+    pub fn broadcast_watch_subscriptions(&self) {
+        if let Ok(subs) = self.store.list_watch_subscriptions() {
+            self.send_ws_json("watchSubscriptions", &subs);
+        }
+    }
+
     pub async fn broadcast_scrape_config(&self) {
         let sc = self.inner.lock().unwrap().scrape_cfg.clone();
         self.send_ws_json("scrapeConfig", &sc);

@@ -25,12 +25,21 @@ import type {
   SegmentSnapshot,
   ServerConfig,
   TaskItem,
+  WatchActionResult,
+  WatchAuditItem,
+  WatchAuditResult,
+  WatchAuditStatus,
+  WatchAuthorCandidate,
+  WatchKind,
+  WatchMatchLogic,
+  WatchMode,
+  WatchSubscription,
 } from 'streamdock/contract';
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, watchEffect } from 'vue';
 import AppIcon from './AppIcon.vue';
 
 type ThemeMode = 'system' | 'light' | 'dark';
-type ViewTab = 'tasks' | 'rss' | 'scrape' | 'settings';
+type ViewTab = 'tasks' | 'rss' | 'watch' | 'scrape' | 'settings';
 type SettingsTab = 'download' | 'network' | 'appearance';
 
 const appVersion = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : 'dev';
@@ -301,6 +310,187 @@ const rssForm = reactive({
   scrapeDownloadImages: true,
 });
 
+// ==================== Watch Center (Author + Multi-Keyword) ====================
+const watchSubs = ref<WatchSubscription[]>([]);
+const watchMissingTotal = computed(() => watchSubs.value.reduce((sum, item) => sum + (item.missingCount || 0), 0));
+const watchSelectedId = ref('');
+const watchDetailOpen = ref(false);
+const activeWatchSub = computed(() => watchSubs.value.find(item => item.id === watchSelectedId.value) || watchSubs.value[0]);
+const watchAudit = ref<WatchAuditResult | null>(null);
+const watchAuditLoading = ref(false);
+const watchAuditError = ref('');
+const watchStatusFilter = ref<'missing' | 'maybe_owned' | 'downloading' | 'owned' | 'ignored' | 'all'>('missing');
+const watchSelectedGuids = reactive(new Set<string>());
+const watchActionBusy = ref(false);
+const watchEditorOpen = ref(false);
+const watchEditingSub = ref<WatchSubscription | null>(null);
+const watchDeleteSub = ref<WatchSubscription | null>(null);
+const watchAuthorQuery = ref('');
+const watchAuthorResults = ref<WatchAuthorCandidate[]>([]);
+const watchAuthorSearching = ref(false);
+let watchAuthorTimer: ReturnType<typeof setTimeout>;
+const watchForm = reactive({
+  kind: 'author' as WatchKind,
+  name: '',
+  termsText: '',
+  matchLogic: 'any' as WatchMatchLogic,
+  mode: 'follow_new' as WatchMode,
+  autoDownload: true,
+  excludePattern: '',
+  saveDir: '',
+  minMatchScore: 75,
+  autoScrape: true,
+  enabled: true,
+});
+const watchParsedTerms = computed(() =>
+  watchForm.termsText
+    .split(/[\n\r,，|]+/)
+    .map(s => s.trim().replace(/^@/, ''))
+    .filter(Boolean)
+);
+const visibleWatchItems = computed(() => {
+  const list = watchAudit.value?.items || [];
+  if (watchStatusFilter.value === 'all') return list;
+  return list.filter(it => it.status === watchStatusFilter.value);
+});
+const allWatchSelected = computed(
+  () => visibleWatchItems.value.length > 0 && visibleWatchItems.value.every(it => watchSelectedGuids.has(it.guid))
+);
+
+function watchStatusMeta(status: WatchAuditStatus) {
+  if (status === 'missing') return { text: '缺失', tone: 'red' };
+  if (status === 'maybe_owned') return { text: '疑似已有', tone: 'amber' };
+  if (status === 'downloading') return { text: '队列中', tone: 'blue' };
+  if (status === 'owned') return { text: '已拥有', tone: 'green' };
+  return { text: '已忽略', tone: 'neutral' };
+}
+
+function openWatch(mobileList = false) {
+  view.value = 'watch';
+  if (mobileList) watchDetailOpen.value = false;
+  if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
+  if (activeWatchSub.value && (!watchAudit.value || watchAudit.value.subscriptionId !== activeWatchSub.value.id)) {
+    void runWatchAudit();
+  }
+}
+
+function selectWatchSub(id: string) {
+  watchSelectedId.value = id;
+  watchDetailOpen.value = true;
+  watchSelectedGuids.clear();
+  void runWatchAudit();
+}
+
+async function runWatchAudit() {
+  const sub = activeWatchSub.value;
+  if (!sub) return;
+  watchAuditLoading.value = true;
+  watchAuditError.value = '';
+  watchSelectedGuids.clear();
+  try {
+    const res = await api<WatchAuditResult>(`watch/subscriptions/${encodeURIComponent(sub.id)}/audit`, {});
+    watchAudit.value = res;
+    if (res.missing === 0 && watchStatusFilter.value === 'missing') {
+      watchStatusFilter.value = res.total > 0 ? 'all' : 'missing';
+    }
+  } catch (error) {
+    watchAuditError.value = (error as Error).message;
+  } finally {
+    watchAuditLoading.value = false;
+  }
+}
+
+async function searchWatchAuthors(q = watchAuthorQuery.value) {
+  watchAuthorSearching.value = true;
+  try {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set('q', q.trim());
+    params.set('limit', '20');
+    watchAuthorResults.value = await api<WatchAuthorCandidate[]>(`watch/authors?${params.toString()}`);
+  } catch {
+    watchAuthorResults.value = [];
+  } finally {
+    watchAuthorSearching.value = false;
+  }
+}
+
+watch(watchAuthorQuery, val => {
+  if (!watchEditorOpen.value || watchForm.kind !== 'author') return;
+  clearTimeout(watchAuthorTimer);
+  watchAuthorTimer = setTimeout(() => {
+    void searchWatchAuthors(val);
+  }, 220);
+});
+
+function pickWatchAuthor(cand: WatchAuthorCandidate) {
+  watchForm.name = cand.name;
+  const existing = new Set(watchParsedTerms.value.map(s => s.toLowerCase()));
+  if (!existing.has(cand.name.toLowerCase())) {
+    watchForm.termsText = watchForm.termsText.trim() ? `${watchForm.termsText.trim()}\n${cand.name}` : cand.name;
+  }
+}
+
+async function openWatchEditor(sub: WatchSubscription | null) {
+  watchEditingSub.value = sub;
+  watchForm.kind = sub?.kind ?? 'author';
+  watchForm.name = sub?.name ?? '';
+  watchForm.termsText = sub?.terms?.join('\n') ?? '';
+  watchForm.matchLogic = sub?.matchLogic ?? 'any';
+  watchForm.mode = sub?.mode ?? 'follow_new';
+  watchForm.autoDownload = sub ? sub.autoDownload : true;
+  watchForm.excludePattern = sub?.excludePattern ?? '';
+  watchForm.saveDir = sub?.saveDir ?? '';
+  watchForm.minMatchScore = sub?.minMatchScore ?? 75;
+  watchForm.autoScrape = sub ? sub.autoScrape : true;
+  watchForm.enabled = sub ? sub.enabled : true;
+  watchAuthorQuery.value = '';
+  watchAuthorResults.value = [];
+  watchEditorOpen.value = true;
+  await openModal();
+  if (watchForm.kind === 'author') void searchWatchAuthors('');
+}
+
+async function openDeleteWatch(sub: WatchSubscription) {
+  watchDeleteSub.value = sub;
+  await openModal();
+}
+
+function toggleWatchGuid(guid: string) {
+  if (watchSelectedGuids.has(guid)) watchSelectedGuids.delete(guid);
+  else watchSelectedGuids.add(guid);
+}
+
+function toggleAllWatchItems() {
+  if (allWatchSelected.value) {
+    watchSelectedGuids.clear();
+  } else {
+    for (const it of visibleWatchItems.value) watchSelectedGuids.add(it.guid);
+  }
+}
+
+async function actWatchItems(targets: WatchAuditItem[], actionType: 'download' | 'ignore' | 'unignore' | 'mark_owned') {
+  const sub = activeWatchSub.value;
+  if (!sub || !targets.length) return;
+  watchActionBusy.value = true;
+  try {
+    const res = await api<WatchActionResult>(`watch/subscriptions/${encodeURIComponent(sub.id)}/actions`, {
+      action: actionType,
+      items: targets.map(it => ({ sourceId: it.sourceId, guid: it.guid })),
+    });
+    watchSelectedGuids.clear();
+    if (actionType === 'download') {
+      notify(res.errors.length ? `已加入 ${res.queued} 个补全下载，${res.errors.length} 个失败` : `已加入 ${res.queued} 个补全下载`, res.errors.length > 0 && res.queued === 0);
+    } else {
+      notify(`已更新 ${res.updated} 条追更状态`);
+    }
+    await runWatchAudit();
+  } catch (error) {
+    notify((error as Error).message, true);
+  } finally {
+    watchActionBusy.value = false;
+  }
+}
+
 function formatBytesInput(value = 0) {
   if (!value || value <= 0) return '';
   if (value >= 1000 ** 3 && value % 1000 ** 3 === 0) return `${value / 1000 ** 3} GB`;
@@ -417,7 +607,16 @@ watch(visible, items => {
   for (const url of selected) if (!urlSet.has(url)) selected.delete(url);
 });
 const modalOpen = computed(
-  () => newDownloadOpen.value || !!detailsUrl.value || loginOpen.value || !!editTask.value || removeTasks.value.length > 0 || rssEditorOpen.value || !!rssDeleteSource.value
+  () =>
+    newDownloadOpen.value ||
+    !!detailsUrl.value ||
+    loginOpen.value ||
+    !!editTask.value ||
+    removeTasks.value.length > 0 ||
+    rssEditorOpen.value ||
+    !!rssDeleteSource.value ||
+    watchEditorOpen.value ||
+    !!watchDeleteSub.value
 );
 watch(modalOpen, open => {
   document.documentElement.classList.toggle('modal-open', open);
@@ -522,18 +721,26 @@ async function load() {
   const jobRevision = scrapeJobRevision;
   const cfgRevision = scrapeConfigRevision;
   try {
-    const [items, settingsData, sourcesData, jobData, scrapeCfgData] = await Promise.all([
+    const [items, settingsData, sourcesData, jobData, scrapeCfgData, watchData] = await Promise.all([
       api<Record<string, TaskItem>>('tasks'),
       api<ServerConfig>('config'),
       api<RssSource[]>('rss/sources'),
       api<ScrapeJobSnapshot | null>('scrape/job'),
       api<ScrapeConfig>('scrape/config'),
+      api<WatchSubscription[]>('watch/subscriptions').catch(() => [] as WatchSubscription[]),
     ]);
     if (sequence !== loadSequence) return;
     if (revision === tasksRevision) tasks.value = items;
     if (jobRevision === scrapeJobRevision) applyScrapeJob(jobData ?? null);
     Object.assign(config, settingsData);
     rssSources.value = Array.isArray(sourcesData) ? sourcesData : [];
+    watchSubs.value = Array.isArray(watchData) ? watchData : [];
+    if (watchSelectedId.value && !watchSubs.value.some(item => item.id === watchSelectedId.value)) {
+      watchSelectedId.value = '';
+      watchDetailOpen.value = false;
+      watchAudit.value = null;
+    }
+    if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
     if (rssSelectedId.value && !rssSources.value.some(item => item.id === rssSelectedId.value)) {
       rssSelectedId.value = '';
       rssDetailOpen.value = false;
@@ -589,6 +796,15 @@ function connect() {
       }
       if (message.type === 'scrapeJob') {
         applyScrapeJob((message.data as ScrapeJobSnapshot | null | undefined) ?? null, true);
+      }
+      if (message.type === 'watchSubscriptions') {
+        watchSubs.value = Array.isArray(message.data) ? message.data : [];
+        if (watchSelectedId.value && !watchSubs.value.some(item => item.id === watchSelectedId.value)) {
+          watchSelectedId.value = '';
+          watchDetailOpen.value = false;
+          watchAudit.value = null;
+        }
+        if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
       }
     } catch {
       notify('任务数据接收失败，正在重新同步', true);
@@ -883,6 +1099,9 @@ function closeModal() {
   rssDeleteSource.value = null;
   rssValidateResult.value = null;
   rssValidateError.value = '';
+  watchEditorOpen.value = false;
+  watchEditingSub.value = null;
+  watchDeleteSub.value = null;
   modalError.value = '';
   modalRef.value?.close();
 }
@@ -992,6 +1211,45 @@ async function modalSubmit() {
       }
       await load();
       if (view.value === 'rss' && activeRssSource.value) await loadRssItems();
+    } else if (watchEditorOpen.value) {
+      const terms = watchParsedTerms.value;
+      const payload = {
+        kind: watchForm.kind,
+        name: watchForm.name.trim(),
+        terms,
+        matchLogic: watchForm.matchLogic,
+        mode: watchForm.mode,
+        autoDownload: watchForm.autoDownload,
+        excludePattern: watchForm.excludePattern.trim(),
+        saveDir: watchForm.saveDir.trim(),
+        minMatchScore: Number(watchForm.minMatchScore) || 75,
+        autoScrape: watchForm.autoScrape,
+        enabled: watchForm.enabled,
+      };
+      if (watchEditingSub.value) {
+        await api<WatchSubscription>(`watch/subscriptions/${encodeURIComponent(watchEditingSub.value.id)}`, payload);
+        notify('追更设置已保存');
+        await load();
+        if (view.value === 'watch' && activeWatchSub.value) await runWatchAudit();
+      } else {
+        const created = await api<WatchSubscription>('watch/subscriptions', payload);
+        watchSelectedId.value = created.id;
+        watchDetailOpen.value = true;
+        view.value = 'watch';
+        notify('已添加追更订阅');
+        await load();
+        await runWatchAudit();
+      }
+    } else if (watchDeleteSub.value) {
+      const targetId = watchDeleteSub.value.id;
+      await api(`watch/subscriptions/${encodeURIComponent(targetId)}/delete`, {});
+      notify(`已删除追更「${watchDeleteSub.value.name}」`);
+      if (watchSelectedId.value === targetId) {
+        watchSelectedId.value = '';
+        watchAudit.value = null;
+        watchDetailOpen.value = false;
+      }
+      await load();
     }
     modalBusy.value = false;
     closeModal();
@@ -1923,6 +2181,11 @@ onBeforeUnmount(() => {
           <span class="sd-nav-label">RSS 订阅</span>
           <span v-if="rssUnreadTotal" class="sd-nav-badge">{{ rssUnreadTotal }}</span>
         </button>
+        <button type="button" class="sd-nav-item" :aria-current="view === 'watch' ? 'page' : undefined" title="追更中心" @click="openWatch(false)">
+          <AppIcon name="star" :size="17" />
+          <span class="sd-nav-label">追更中心</span>
+          <span v-if="watchMissingTotal" class="sd-nav-badge">{{ watchMissingTotal }}</span>
+        </button>
         <button type="button" class="sd-nav-item" :aria-current="view === 'scrape' ? 'page' : undefined" title="媒体刮削" @click="view = 'scrape'">
           <AppIcon name="film" :size="17" />
           <span class="sd-nav-label">媒体刮削</span>
@@ -1964,6 +2227,7 @@ onBeforeUnmount(() => {
             <span class="sd-brand-icon"><AppIcon name="bolt" :size="16" /></span>
             <strong>StreamDock</strong>
           </a>
+          <span class="sd-version-pill" :title="`StreamDock v${appVersion}`">v{{ appVersion }}</span>
           <i class="sd-conn-dot" :style="{ background: connection === 'online' ? 'var(--green)' : connection === 'connecting' ? 'var(--amber)' : 'var(--red)' }" :title="connection === 'online' ? '服务已连接' : connection === 'connecting' ? '正在连接' : '服务未连接'" />
         </div>
         <div class="sd-mobile-header-right">
@@ -2531,6 +2795,260 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
+        <!-- ==================== WATCH CENTER VIEW ==================== -->
+        <template v-else-if="view === 'watch'">
+          <div class="sd-topbar">
+            <div class="sd-page-title">
+              <h1>追更中心</h1>
+              <p>支持多作者追更与多关键字追更，新片自动入队下载或一键查漏补全本地库</p>
+            </div>
+            <div class="sd-topbar-actions">
+              <button type="button" class="btn btn-primary" :disabled="connection !== 'online'" @click="openWatchEditor(null)">
+                <AppIcon name="plus" :size="15" />
+                <span>新建追更</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="!watchSubs.length" class="sd-panel sd-empty">
+            <span class="sd-empty-icon"><AppIcon name="star" :size="24" /></span>
+            <h3>暂无追更订阅</h3>
+            <p>可按「作者（支持别名）」或「多关键字（任意/全部命中）」追更新片自动下载，也能对比本地目录快速查漏补全缺失视频。</p>
+            <button type="button" class="btn btn-primary" :disabled="connection !== 'online'" @click="openWatchEditor(null)">
+              <AppIcon name="plus" :size="15" />
+              <span>新建追更订阅</span>
+            </button>
+          </div>
+
+          <div v-else class="sd-rss-shell" :class="{ 'mobile-detail': watchDetailOpen }">
+            <aside class="sd-panel sd-rss-sidebar" aria-label="追更列表">
+              <div class="sd-rss-sidehead">
+                <div class="sd-rss-sidetitle">
+                  <span>追更列表</span>
+                  <span class="sd-pill neutral">{{ watchSubs.length }}</span>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" :disabled="connection !== 'online'" @click="openWatchEditor(null)">
+                  <AppIcon name="plus" :size="13" /><span>新建</span>
+                </button>
+              </div>
+
+              <div class="sd-rss-sourcelist">
+                <button
+                  v-for="sub in watchSubs"
+                  :key="sub.id"
+                  type="button"
+                  class="sd-rss-source"
+                  :aria-current="activeWatchSub?.id === sub.id ? 'true' : undefined"
+                  @click="selectWatchSub(sub.id)"
+                >
+                  <span class="sd-card-icon" :class="sub.kind === 'author' ? 'blue' : 'purple'" style="width: 30px; height: 30px; border-radius: 8px">
+                    <AppIcon :name="sub.kind === 'author' ? 'star' : 'search'" :size="15" />
+                  </span>
+                  <span class="sd-rss-source-copy">
+                    <strong>{{ sub.name }}</strong>
+                    <span>{{ sub.kind === 'author' ? '作者' : '关键字' }} · {{ sub.mode === 'backfill' ? '仅补全' : sub.autoDownload ? '自动追更' : '手动追更' }}</span>
+                  </span>
+                  <span v-if="sub.missingCount > 0" class="sd-pill red">缺 {{ sub.missingCount }}</span>
+                </button>
+              </div>
+            </aside>
+
+            <section v-if="activeWatchSub" class="sd-panel sd-rss-main" aria-label="追更详情与查漏">
+              <div class="sd-rss-backbar">
+                <button type="button" class="btn btn-sm btn-secondary" @click="watchDetailOpen = false">
+                  <AppIcon name="back" :size="15" /><span>返回追更列表</span>
+                </button>
+              </div>
+
+              <div class="sd-rss-head">
+                <div style="min-width: 0; flex: 1">
+                  <div class="sd-rss-titleline">
+                    <h2>{{ activeWatchSub.name }}</h2>
+                    <span class="sd-pill" :class="activeWatchSub.kind === 'author' ? 'blue' : 'purple'">{{ activeWatchSub.kind === 'author' ? '作者追更' : activeWatchSub.matchLogic === 'all' ? '关键字 (全部命中)' : '关键字 (任意命中)' }}</span>
+                    <span v-if="activeWatchSub.autoDownload && activeWatchSub.mode !== 'backfill'" class="sd-pill green">新片自动下</span>
+                    <span v-if="activeWatchSub.autoScrape" class="sd-pill teal">自动 NFO</span>
+                    <span v-if="!activeWatchSub.enabled" class="sd-pill neutral">已停用</span>
+                  </div>
+                  <div class="sd-term-chips">
+                    <span v-for="term in activeWatchSub.terms" :key="term" class="sd-rss-tag">{{ term }}</span>
+                    <span v-if="activeWatchSub.excludePattern" class="sd-pill red">排除: {{ activeWatchSub.excludePattern }}</span>
+                  </div>
+                </div>
+
+                <div class="sd-rss-head-actions">
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="watchAuditLoading || connection !== 'online'" @click="runWatchAudit">
+                    <span v-if="watchAuditLoading" class="spinner mini" />
+                    <AppIcon v-else name="retry" :size="13" />
+                    <span>{{ watchAuditLoading ? '比对中…' : '查漏比对' }}</span>
+                  </button>
+                  <button type="button" class="icon-btn" title="编辑追更" aria-label="编辑追更" :disabled="connection !== 'online'" @click="openWatchEditor(activeWatchSub)">
+                    <AppIcon name="edit" :size="15" />
+                  </button>
+                  <button type="button" class="icon-btn danger" title="删除追更" aria-label="删除追更" :disabled="connection !== 'online'" @click="openDeleteWatch(activeWatchSub)">
+                    <AppIcon name="trash" :size="15" />
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="watchAudit && watchAudit.subscriptionId === activeWatchSub.id" class="sd-watch-progress-card">
+                <div class="sd-watch-progress-top">
+                  <div class="sd-watch-progress-stats">
+                    <strong>收集完整度 {{ watchAudit.completenessPct }}%</strong>
+                    <span class="sd-pill green">已拥有 {{ watchAudit.owned }}</span>
+                    <span v-if="watchAudit.downloading" class="sd-pill blue">队列中 {{ watchAudit.downloading }}</span>
+                    <span v-if="watchAudit.maybeOwned" class="sd-pill amber">疑似已有 {{ watchAudit.maybeOwned }}</span>
+                    <span class="sd-pill" :class="watchAudit.missing ? 'red' : 'neutral'">缺失 {{ watchAudit.missing }}</span>
+                  </div>
+                  <button
+                    v-if="watchAudit.missing > 0"
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    :disabled="watchActionBusy || connection !== 'online'"
+                    @click="actWatchItems(watchAudit.items.filter(it => it.status === 'missing'), 'download')"
+                  >
+                    <AppIcon name="arrow" :size="13" />
+                    <span>补全全部缺失 ({{ watchAudit.missing }})</span>
+                  </button>
+                </div>
+                <div class="sd-progress-track">
+                  <div class="sd-progress-fill" :class="{ done: watchAudit.missing === 0 }" :style="{ width: `${watchAudit.completenessPct}%` }" />
+                </div>
+              </div>
+
+              <div class="sd-rss-controls">
+                <div class="sd-segmented sd-rss-tabs" role="tablist" aria-label="追更状态筛选">
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'missing', 'is-danger': (watchAudit?.missing || 0) > 0 }" @click="watchStatusFilter = 'missing'">
+                    缺失 <span class="seg-count">{{ watchAudit?.missing ?? 0 }}</span>
+                  </button>
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'maybe_owned' }" @click="watchStatusFilter = 'maybe_owned'">
+                    疑似已有 <span class="seg-count">{{ watchAudit?.maybeOwned ?? 0 }}</span>
+                  </button>
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'downloading' }" @click="watchStatusFilter = 'downloading'">
+                    队列中 <span class="seg-count">{{ watchAudit?.downloading ?? 0 }}</span>
+                  </button>
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'owned' }" @click="watchStatusFilter = 'owned'">
+                    已拥有 <span class="seg-count">{{ watchAudit?.owned ?? 0 }}</span>
+                  </button>
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'ignored' }" @click="watchStatusFilter = 'ignored'">
+                    已忽略 <span class="seg-count">{{ watchAudit?.ignored ?? 0 }}</span>
+                  </button>
+                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'all' }" @click="watchStatusFilter = 'all'">
+                    全部 <span class="seg-count">{{ watchAudit?.total ?? 0 }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <fieldset v-if="visibleWatchItems.length" class="sd-panel-toolbar" :class="{ 'has-selection': watchSelectedGuids.size }">
+                <legend class="sr-only">批量操作追更条目</legend>
+                <div class="sd-toolbar-left">
+                  <label class="task-checkbox">
+                    <input type="checkbox" :checked="allWatchSelected" :disabled="watchActionBusy" aria-label="全选当前条目" @change="toggleAllWatchItems" />
+                    <span>{{ watchSelectedGuids.size ? `已选 ${watchSelectedGuids.size} 项` : '全选当前' }}</span>
+                  </label>
+                  <span v-if="!watchSelectedGuids.size" class="sd-selection-hint">勾选条目可批量补全下载或忽略</span>
+                </div>
+                <div v-if="watchSelectedGuids.size" class="sd-toolbar-right">
+                  <button type="button" class="btn btn-sm btn-primary" :disabled="watchActionBusy || connection !== 'online'" @click="actWatchItems(visibleWatchItems.filter(it => watchSelectedGuids.has(it.guid)), 'download')">
+                    <AppIcon name="arrow" :size="13" /><span>补全下载 ({{ watchSelectedGuids.size }})</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="watchActionBusy || connection !== 'online'" @click="actWatchItems(visibleWatchItems.filter(it => watchSelectedGuids.has(it.guid)), 'ignore')">
+                    <span>忽略所选</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" @click="watchSelectedGuids.clear()">取消选择</button>
+                </div>
+              </fieldset>
+
+              <p v-if="watchAuditError" class="form-error" style="margin: 12px 18px 0" role="alert">{{ watchAuditError }}</p>
+
+              <div class="sd-rss-items">
+                <div v-if="watchAuditLoading" class="sd-loading-state" role="status">
+                  <div v-for="n in 3" :key="n" class="sd-skeleton-card">
+                    <span class="sd-skeleton-bar w-60" />
+                    <span class="sd-skeleton-bar w-40" />
+                  </div>
+                  <p>正在扫描本地目录并比对上游作品…</p>
+                </div>
+
+                <div v-else-if="!visibleWatchItems.length" class="sd-empty">
+                  <span class="sd-empty-icon"><AppIcon name="check" :size="22" /></span>
+                  <h3>{{ watchAudit?.total ? '当前分类下没有作品' : '暂未匹配到上游作品' }}</h3>
+                  <p>{{ watchAudit?.total ? '可切换上方状态标签查看已拥有或全部作品。' : '请先在「RSS 订阅」中刷新数据源，或调整作者别名 / 关键字后再比对。' }}</p>
+                </div>
+
+                <article
+                  v-for="item in visibleWatchItems"
+                  v-else
+                  :key="`${item.sourceId}-${item.guid}`"
+                  class="sd-rss-item"
+                  :class="{ 'row-selected': watchSelectedGuids.has(item.guid) }"
+                >
+                  <div class="sd-rss-item-left">
+                    <label class="task-checkbox" style="margin-top: 2px">
+                      <input type="checkbox" :checked="watchSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleWatchGuid(item.guid)" />
+                      <span class="sr-only">选择 {{ item.title }}</span>
+                    </label>
+                    <div class="sd-rss-item-body">
+                      <strong class="sd-rss-item-title">{{ item.title }}</strong>
+                      <div class="sd-rss-item-meta">
+                        <span>{{ item.sourceName }}</span>
+                        <span v-if="item.pubDate">· {{ formatTime(item.pubDate) }}</span>
+                        <span v-else-if="item.pubDateText">· {{ item.pubDateText }}</span>
+                        <span v-if="item.authors.length">· 作者 {{ item.authors.join(' / ') }}</span>
+                        <span v-if="item.enclosureLength > 0">· {{ bytes(item.enclosureLength) }}</span>
+                      </div>
+                      <p v-if="item.matchReason || item.localPath" class="field-help" style="margin: 2px 0 0">
+                        {{ item.matchReason }}<template v-if="item.localPath"> · {{ item.localPath }}</template>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div class="sd-rss-item-right">
+                    <span class="sd-pill" :class="watchStatusMeta(item.status).tone">{{ watchStatusMeta(item.status).text }}</span>
+                    <div class="sd-task-actions">
+                      <button
+                        v-if="item.status === 'missing' || item.status === 'maybe_owned'"
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        :disabled="watchActionBusy || connection !== 'online'"
+                        @click="actWatchItems([item], 'download')"
+                      >
+                        <AppIcon name="arrow" :size="13" /><span>补全下载</span>
+                      </button>
+                      <button
+                        v-if="item.status === 'maybe_owned'"
+                        type="button"
+                        class="btn btn-sm btn-secondary"
+                        :disabled="watchActionBusy || connection !== 'online'"
+                        @click="actWatchItems([item], 'mark_owned')"
+                      >
+                        <span>确认已有</span>
+                      </button>
+                      <button
+                        v-if="item.status === 'missing' || item.status === 'maybe_owned'"
+                        type="button"
+                        class="btn btn-sm btn-secondary"
+                        :disabled="watchActionBusy || connection !== 'online'"
+                        @click="actWatchItems([item], 'ignore')"
+                      >
+                        <span>忽略</span>
+                      </button>
+                      <button
+                        v-if="item.status === 'ignored'"
+                        type="button"
+                        class="btn btn-sm btn-secondary"
+                        :disabled="watchActionBusy || connection !== 'online'"
+                        @click="actWatchItems([item], 'unignore')"
+                      >
+                        <span>恢复</span>
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              </div>
+            </section>
+          </div>
+        </template>
+
         <!-- ==================== SCRAPE VIEW ==================== -->
         <template v-else-if="view === 'scrape'">
           <div class="sd-topbar">
@@ -3046,6 +3564,11 @@ onBeforeUnmount(() => {
         <span>订阅</span>
         <span v-if="rssUnreadTotal" class="sd-mobile-badge">{{ rssUnreadTotal }}</span>
       </button>
+      <button type="button" class="sd-mobile-tab" :aria-current="view === 'watch' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); openWatch(true)">
+        <AppIcon name="star" :size="20" />
+        <span>追更</span>
+        <span v-if="watchMissingTotal" class="sd-mobile-badge">{{ watchMissingTotal }}</span>
+      </button>
       <button type="button" class="sd-mobile-tab primary-fab" :aria-current="newDownloadOpen ? 'page' : undefined" aria-label="新建下载" @click="newDownload('download')">
         <span class="sd-mobile-fab-circle"><AppIcon name="plus" :size="20" /></span>
       </button>
@@ -3073,8 +3596,8 @@ onBeforeUnmount(() => {
     <dialog
       ref="modalRef"
       class="sd-dialog"
-      :class="[detailsUrl ? 'sd-drawer' : 'sd-modal', { compact: loginOpen || removeTasks.length > 0 || !!rssDeleteSource }]"
-      :aria-label="loginOpen ? '服务访问密码' : newDownloadOpen ? entryTitle : detailsUrl ? '下载详情' : editTask ? '修改请求头' : rssEditorOpen ? (rssEditingSource ? '编辑订阅源' : '添加 RSS 订阅源') : rssDeleteSource ? '删除订阅源' : '移除任务'"
+      :class="[detailsUrl ? 'sd-drawer' : 'sd-modal', { compact: loginOpen || removeTasks.length > 0 || !!rssDeleteSource || !!watchDeleteSub }]"
+      :aria-label="loginOpen ? '服务访问密码' : newDownloadOpen ? entryTitle : detailsUrl ? '下载详情' : editTask ? '修改请求头' : rssEditorOpen ? (rssEditingSource ? '编辑订阅源' : '添加 RSS 订阅源') : rssDeleteSource ? '删除订阅源' : watchEditorOpen ? (watchEditingSub ? '编辑追更订阅' : '新建追更订阅') : watchDeleteSub ? '删除追更订阅' : '移除任务'"
       @cancel.prevent="closeModal"
       @keydown.esc.prevent="closeModal"
       @click="($event.target === modalRef) && closeModal()"
@@ -3082,12 +3605,12 @@ onBeforeUnmount(() => {
       <form v-if="modalOpen" class="sd-dialog-surface" @submit.prevent="modalSubmit">
         <div class="sd-dialog-head">
           <div class="sd-dialog-heading">
-            <span class="sd-card-icon" :class="removeTasks.length || rssDeleteSource ? 'red' : rssEditorOpen ? 'amber' : entryMode === 'extract' && newDownloadOpen ? 'purple' : 'blue'">
-              <AppIcon :name="loginOpen ? 'lock' : newDownloadOpen ? (entryMode === 'extract' ? 'link' : 'plus') : detailsUrl ? 'grid' : editTask ? 'edit' : rssEditorOpen ? 'rss' : 'trash'" :size="18" />
+            <span class="sd-card-icon" :class="removeTasks.length || rssDeleteSource || watchDeleteSub ? 'red' : rssEditorOpen ? 'amber' : (entryMode === 'extract' && newDownloadOpen) || (watchEditorOpen && watchForm.kind === 'keyword') ? 'purple' : 'blue'">
+              <AppIcon :name="loginOpen ? 'lock' : newDownloadOpen ? (entryMode === 'extract' ? 'link' : 'plus') : detailsUrl ? 'grid' : editTask ? 'edit' : rssEditorOpen ? 'rss' : watchEditorOpen ? 'star' : 'trash'" :size="18" />
             </span>
             <div>
-              <h2>{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片详情') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h2>
-              <p>{{ loginOpen ? '输入访问密码以解锁工作台' : newDownloadOpen ? (entryMode === 'extract' ? '先查找网页媒体，再勾选需要下载的内容' : '粘贴资源地址或平台分享文本，支持批量添加') : detailsUrl ? '实时查看切片状态与任务诊断' : editTask ? '更新访问凭据，保留已下载的分片缓存' : rssEditorOpen ? '拉取完整订阅列表并配置规则过滤与自动 NFO' : rssDeleteSource ? '将清理该订阅源及其全部缓存条目' : '选择需要清理的内容，成品文件默认保留' }}</p>
+              <h2>{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片详情') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : watchEditorOpen ? (watchEditingSub ? `编辑追更：${watchEditingSub.name}` : '新建追更订阅') : watchDeleteSub ? `删除追更「${watchDeleteSub.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h2>
+              <p>{{ loginOpen ? '输入访问密码以解锁工作台' : newDownloadOpen ? (entryMode === 'extract' ? '先查找网页媒体，再勾选需要下载的内容' : '粘贴资源地址或平台分享文本，支持批量添加') : detailsUrl ? '实时查看切片状态与任务诊断' : editTask ? '更新访问凭据，保留已下载的分片缓存' : rssEditorOpen ? '拉取完整订阅列表并配置规则过滤与自动 NFO' : rssDeleteSource ? '将清理该订阅源及其全部缓存条目' : watchEditorOpen ? '支持多作者（含别名）与多关键字追更，默认新片自动下载' : watchDeleteSub ? '仅移除追更规则，不会删除已下载的本地视频' : '选择需要清理的内容，成品文件默认保留' }}</p>
             </div>
           </div>
           <button v-if="!loginOpen" type="button" class="icon-btn" aria-label="关闭对话框" :disabled="modalBusy" @click="closeModal">
@@ -3465,6 +3988,97 @@ onBeforeUnmount(() => {
             <p class="field-help">已加入下载队列的任务和本地已下载视频文件不会被删除。</p>
           </template>
 
+          <!-- Watch Subscription Editor -->
+          <template v-else-if="watchEditorOpen">
+            <div class="sd-segmented full-width" style="margin-bottom: 14px">
+              <button type="button" :class="{ 'is-active': watchForm.kind === 'author' }" @click="watchForm.kind = 'author'; searchWatchAuthors(watchAuthorQuery)">作者追更</button>
+              <button type="button" :class="{ 'is-active': watchForm.kind === 'keyword' }" @click="watchForm.kind = 'keyword'">多关键字追更</button>
+            </div>
+
+            <template v-if="watchForm.kind === 'author'">
+              <label class="field-label" for="watch-author-search">从已有订阅源搜索作者 <span class="field-note">点击快速填入</span></label>
+              <input id="watch-author-search" v-model="watchAuthorQuery" placeholder="输入作者名搜索…" />
+              <div v-if="watchAuthorResults.length" class="sd-author-results">
+                <button v-for="cand in watchAuthorResults" :key="cand.name" type="button" class="sd-author-pick" @click="pickWatchAuthor(cand)">
+                  <div>
+                    <strong>{{ cand.name }}</strong>
+                    <div><small>{{ cand.sourceNames.join(' · ') }}</small></div>
+                  </div>
+                  <span class="sd-pill blue">{{ cand.count }} 部</span>
+                </button>
+              </div>
+              <p v-else-if="watchAuthorSearching" class="field-help">正在检索作者…</p>
+
+              <label class="field-label" for="watch-name">主作者名</label>
+              <input id="watch-name" v-model="watchForm.name" placeholder="例如 作者名称" required />
+
+              <label class="field-label" for="watch-terms">匹配名与别名 / 马甲 <span class="field-note">逗号、竖线或换行分隔</span></label>
+              <textarea id="watch-terms" v-model="watchForm.termsText" rows="2" placeholder="主作者名&#10;英文名或别名" />
+            </template>
+
+            <template v-else>
+              <label class="field-label" for="watch-kw-name">追更分组名称 <span class="field-note">可选，留空自动用关键字命名</span></label>
+              <input id="watch-kw-name" v-model="watchForm.name" placeholder="例如 4K 纪录片追更" />
+
+              <label class="field-label" for="watch-kw-terms">多个追更关键字 <span class="field-note">一行一个，或用逗号 / | 分隔</span></label>
+              <textarea id="watch-kw-terms" v-model="watchForm.termsText" rows="3" placeholder="4K&#10;纪录片&#10;深海" required />
+              <div v-if="watchParsedTerms.length" class="sd-term-chips">
+                <span v-for="t in watchParsedTerms" :key="t" class="sd-pill purple">{{ t }}</span>
+              </div>
+
+              <label class="field-label" for="watch-logic">多关键字匹配逻辑</label>
+              <select id="watch-logic" v-model="watchForm.matchLogic">
+                <option value="any">任意命中（OR：包含任一关键字即匹配）</option>
+                <option value="all">全部命中（AND：必须同时包含所有关键字）</option>
+              </select>
+            </template>
+
+            <div class="form-grid" style="margin-top: 12px">
+              <div>
+                <label class="field-label" style="margin-top: 0" for="watch-mode">追更模式</label>
+                <select id="watch-mode" v-model="watchForm.mode">
+                  <option value="follow_new">仅追更新（发现新片自动下）</option>
+                  <option value="both">查漏补全 + 持续追更新</option>
+                  <option value="backfill">仅查漏补全（对比本地找缺失）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" style="margin-top: 0" for="watch-score">本地查漏匹配阈值 (40–100)</label>
+                <input id="watch-score" v-model.number="watchForm.minMatchScore" type="number" min="40" max="100" />
+              </div>
+            </div>
+
+            <div class="form-grid" style="margin-top: 12px">
+              <div>
+                <label class="field-label" style="margin-top: 0" for="watch-exclude">排除关键词 <span class="field-note">可选</span></label>
+                <input id="watch-exclude" v-model="watchForm.excludePattern" placeholder="例如 预告|花絮" />
+              </div>
+              <div>
+                <label class="field-label" style="margin-top: 0" for="watch-savedir">独立保存目录 <span class="field-note">留空用默认</span></label>
+                <input id="watch-savedir" v-model="watchForm.saveDir" :placeholder="config.saveDir || './downloads'" />
+              </div>
+            </div>
+
+            <label v-if="watchForm.mode !== 'backfill'" class="check-field">
+              <input v-model="watchForm.autoDownload" type="checkbox" />
+              <span>有新视频自动加入下载队列<small>默认开启；仅对订阅后新发布的视频生效，不会一次性下载旧历史。</small></span>
+            </label>
+            <label class="check-field">
+              <input v-model="watchForm.autoScrape" type="checkbox" />
+              <span>下载完成后自动生成 Emby NFO 与海报<small>精准绑定详情页地址，自动归档或原地生成 NFO。</small></span>
+            </label>
+            <label class="check-field">
+              <input v-model="watchForm.enabled" type="checkbox" />
+              <span>启用该追更订阅</span>
+            </label>
+          </template>
+
+          <!-- Delete Watch Subscription Confirm -->
+          <template v-else-if="watchDeleteSub">
+            <p style="margin: 0 0 8px">确定删除追更订阅「{{ watchDeleteSub.name }}」？</p>
+            <p class="field-help">已下载的视频文件和历史下载任务都会保留，不会被删除。</p>
+          </template>
+
           <!-- Remove Tasks Confirm -->
           <template v-else-if="removeTasks.length">
             <p style="margin: 0 0 8px">{{ removeTasks.length === 1 ? name(removeTasks[0]) : `将移除所选的 ${removeTasks.length} 个任务，正在运行的任务会先停止。` }}</p>
@@ -3491,9 +4105,9 @@ onBeforeUnmount(() => {
         </div>
         <div v-else class="sd-dialog-foot">
           <button v-if="!loginOpen" type="button" class="btn btn-secondary" :disabled="modalBusy" @click="closeModal">取消</button>
-          <button type="submit" class="btn" :class="removeTasks.length || rssDeleteSource ? 'btn-danger' : 'btn-primary'" :disabled="modalBusy || extractBusy || (newDownloadOpen && (connection !== 'online' || (entryMode === 'extract' && !selectedExtracted.length)))">
+          <button type="submit" class="btn" :class="removeTasks.length || rssDeleteSource || watchDeleteSub ? 'btn-danger' : 'btn-primary'" :disabled="modalBusy || extractBusy || (newDownloadOpen && (connection !== 'online' || (entryMode === 'extract' && !selectedExtracted.length)))">
             <span v-if="modalBusy" class="spinner" />
-            <span>{{ modalBusy ? '请稍候…' : loginOpen ? '连接服务' : newDownloadOpen ? (entryMode === 'extract' ? `下载所选 (${selectedExtracted.length})` : lines.length > 1 ? `添加 ${lines.length} 个下载` : '开始下载') : editTask ? '保存并继续' : rssEditorOpen ? (rssEditingSource ? '保存修改' : '添加订阅源') : rssDeleteSource ? '确认删除' : '确认移除' }}</span>
+            <span>{{ modalBusy ? '请稍候…' : loginOpen ? '连接服务' : newDownloadOpen ? (entryMode === 'extract' ? `下载所选 (${selectedExtracted.length})` : lines.length > 1 ? `添加 ${lines.length} 个下载` : '开始下载') : editTask ? '保存并继续' : rssEditorOpen ? (rssEditingSource ? '保存修改' : '添加订阅源') : watchEditorOpen ? (watchEditingSub ? '保存设置' : '添加追更') : rssDeleteSource || watchDeleteSub ? '确认删除' : '确认移除' }}</span>
           </button>
         </div>
       </form>
