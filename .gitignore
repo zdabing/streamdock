@@ -45,5 +45,6 @@ pnpm-lock.yaml
 
 # Local AI agent skills
 .agents/
+.stitch/
 skills-lock.json
 .env

@@ -29,14 +29,11 @@ import type {
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, watchEffect } from 'vue';
 import AppIcon from './AppIcon.vue';
 
-type Skin = 'apple' | 'meridian';
 type ThemeMode = 'system' | 'light' | 'dark';
 type ViewTab = 'tasks' | 'rss' | 'scrape' | 'settings';
 type SettingsTab = 'download' | 'network' | 'appearance';
 
 const appVersion = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : 'dev';
-const savedSkin = typeof localStorage !== 'undefined' ? localStorage.getItem('m3u8-skin') : null;
-const skin = ref<Skin>(savedSkin === 'meridian' || savedSkin === 'apple' ? savedSkin : 'apple');
 const savedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('m3u8-theme') : null;
 const themeMode = ref<ThemeMode>(savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system' ? savedTheme : 'system');
 const mediaQuery = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
@@ -45,15 +42,6 @@ const resolvedTheme = computed(() => (themeMode.value === 'system' ? (systemDark
 
 function onSystemThemeChange(event: MediaQueryListEvent) {
   systemDark.value = event.matches;
-}
-
-function setSkin(next: Skin) {
-  skin.value = next;
-  try {
-    localStorage.setItem('m3u8-skin', next);
-  } catch {
-    /* Ignore storage errors. */
-  }
 }
 
 function setThemeMode(next: ThemeMode) {
@@ -70,16 +58,8 @@ function toggleTheme() {
 }
 
 watchEffect(() => {
-  document.documentElement.dataset.skin = skin.value;
   document.documentElement.dataset.theme = resolvedTheme.value;
-  const color =
-    skin.value === 'meridian'
-      ? resolvedTheme.value === 'dark'
-        ? '#000000'
-        : '#f4f4f6'
-      : resolvedTheme.value === 'dark'
-        ? '#17191e'
-        : '#edf0f5';
+  const color = resolvedTheme.value === 'dark' ? '#111215' : '#f5f5f7';
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
 });
 
@@ -1913,470 +1893,578 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="sd-shell">
     <a class="skip-link" href="#main-content">跳到主内容</a>
 
-    <header class="zen-header">
-      <div class="header-left">
-        <a class="brand" href="/" aria-label="StreamDock 首页">
-          <span class="zen-icon zen-icon-blue"><AppIcon name="bolt" :size="20" /></span>
-          <strong>Stream<span>Dock</span></strong>
+    <!-- Desktop Fixed Frosted Sidebar -->
+    <aside class="sd-sidebar" aria-label="主侧边栏">
+      <div class="sd-brand-block">
+        <a class="sd-brand" href="/" aria-label="StreamDock 首页">
+          <span class="sd-brand-icon"><AppIcon name="bolt" :size="17" /></span>
+          <span class="sd-brand-text">
+            <strong>StreamDock</strong>
+            <span class="sd-version-pill" :title="`StreamDock v${appVersion}`">v{{ appVersion }}</span>
+          </span>
         </a>
-        <span class="zen-version-pill" :title="`StreamDock v${appVersion}`">v{{ appVersion }}</span>
-        <div class="zen-status-pill" :class="connection" role="status">
-          <i />
+        <div class="sd-conn-status" :class="connection" role="status">
+          <i class="sd-conn-dot" />
           <span>{{ connection === 'online' ? '服务已连接' : connection === 'connecting' ? '正在连接' : '服务未连接' }}</span>
         </div>
       </div>
 
-      <div class="header-actions">
-        <button
-          type="button"
-          class="zen-mode-toggle"
-          :aria-label="resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'"
-          @click="toggleTheme"
-        >
-          <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="16" />
-          <span>{{ resolvedTheme === 'dark' ? '浅色' : '深色' }}</span>
+      <nav class="sd-nav" aria-label="主导航">
+        <button type="button" class="sd-nav-item" :aria-current="view === 'tasks' ? 'page' : undefined" title="任务概览" @click="view = 'tasks'">
+          <AppIcon name="layers" :size="17" />
+          <span class="sd-nav-label">任务概览</span>
+          <span v-if="active.length" class="sd-nav-badge">{{ active.length }}</span>
         </button>
-        <button type="button" class="button secondary extract-button" aria-label="打开网页提取" @click="newDownload('extract')">
-          <AppIcon name="link" :size="16" />
-          <span>网页提取</span>
+        <button type="button" class="sd-nav-item" :aria-current="view === 'rss' ? 'page' : undefined" title="RSS 订阅" @click="openRss(false)">
+          <AppIcon name="rss" :size="17" />
+          <span class="sd-nav-label">RSS 订阅</span>
+          <span v-if="rssUnreadTotal" class="sd-nav-badge">{{ rssUnreadTotal }}</span>
         </button>
-        <button type="button" class="button primary new-button" @click="newDownload('download')">
-          <AppIcon name="plus" :size="16" />
-          <span>新建下载</span>
+        <button type="button" class="sd-nav-item" :aria-current="view === 'scrape' ? 'page' : undefined" title="媒体刮削" @click="view = 'scrape'">
+          <AppIcon name="film" :size="17" />
+          <span class="sd-nav-label">媒体刮削</span>
+          <span v-if="scrapeJob?.status === 'running'" class="sd-nav-badge">{{ scrapeJob.done }}/{{ scrapeJob.total }}</span>
         </button>
-      </div>
-    </header>
+        <button type="button" class="sd-nav-item" :aria-current="view === 'settings' ? 'page' : undefined" title="系统设置" @click="openSettings()">
+          <AppIcon name="settings" :size="17" />
+          <span class="sd-nav-label">系统设置</span>
+        </button>
+      </nav>
 
-    <nav class="zc-app-nav" aria-label="主导航">
-      <div class="zc-nav-links">
-        <button type="button" class="zc-nav-item" :aria-current="view === 'tasks' ? 'page' : undefined" @click="view = 'tasks'">
-          <span class="zen-icon zen-nav-icon zen-icon-blue"><AppIcon name="layers" :size="16" /></span>
-          <span>任务概览</span>
-          <span v-if="active.length" class="zc-nav-badge">{{ active.length }}</span>
-        </button>
-        <button type="button" class="zc-nav-item" :aria-current="view === 'rss' ? 'page' : undefined" @click="openRss(false)">
-          <span class="zen-icon zen-nav-icon zen-icon-orange"><AppIcon name="rss" :size="16" /></span>
-          <span>RSS 订阅</span>
-          <span v-if="rssUnreadTotal" class="zc-nav-badge">{{ rssUnreadTotal }}</span>
-        </button>
-        <button type="button" class="zc-nav-item" :aria-current="view === 'scrape' ? 'page' : undefined" @click="view = 'scrape'">
-          <span class="zen-icon zen-nav-icon zen-icon-teal"><AppIcon name="film" :size="16" /></span>
-          <span>媒体刮削</span>
-          <span v-if="scrapeJob?.status === 'running'" class="zc-nav-badge">{{ scrapeJob.done }}/{{ scrapeJob.total }}</span>
-        </button>
-        <button type="button" class="zc-nav-item" :aria-current="view === 'settings' ? 'page' : undefined" @click="openSettings()">
-          <span class="zen-icon zen-nav-icon zen-icon-purple"><AppIcon name="settings" :size="16" /></span>
-          <span>系统设置</span>
-        </button>
-      </div>
-      <a class="zc-nav-aside" href="/scriptcat.user.js" target="_blank" rel="noopener noreferrer">
-        <AppIcon name="script" :size="15" />
-        <span>脚本猫脚本</span>
-      </a>
-    </nav>
-
-    <main id="main-content" class="workspace" tabindex="-1">
-      <div v-if="connection === 'offline' && !loginOpen" class="offline-banner" role="status">
-        <AppIcon name="info" :size="16" />
-        <span>服务连接已断开，正在自动重连。</span>
-        <button type="button" @click="connect(); load()">重新连接</button>
-      </div>
-
-      <template v-if="view === 'tasks'">
-        <h1 class="zc-sr-only">下载任务概览</h1>
-
-        <section class="zen-metrics" aria-label="运行指标">
-          <div class="zen-metric-card">
-            <div class="zen-metric-head">
-              <span class="zen-icon zen-small-icon zen-icon-blue"><AppIcon name="activity" :size="16" /></span>
-              <span>实时速率</span>
-            </div>
-            <strong>{{ bytes(speed) }}<small>/s</small></strong>
-            <span class="zen-metric-sub">{{ running }} / {{ config.maxDownloads }} 并发运行</span>
-            <div class="zen-metric-track"><i :style="{ width: `${runningRatio}%` }" /></div>
-          </div>
-
-          <button type="button" class="zen-metric-card interactive" :class="{ selected: tab === 'active' }" @click="tab = 'active'">
-            <div class="zen-metric-head">
-              <span class="zen-icon zen-small-icon zen-icon-teal"><AppIcon name="layers" :size="16" /></span>
-              <span>进行中</span>
-            </div>
-            <strong>{{ active.length }}</strong>
-            <span class="zen-metric-sub">{{ running }} 运行 · {{ Math.max(0, active.length - running) }} 等待或暂停</span>
+      <div class="sd-sidebar-foot">
+        <a class="sd-script-card" href="/scriptcat.user.js" target="_blank" rel="noopener noreferrer" title="安装脚本猫扩展">
+          <span class="sd-script-card-icon"><AppIcon name="script" :size="15" /></span>
+          <span class="sd-script-card-copy">
+            <strong>安装脚本猫扩展</strong>
+            <span>浏览器嗅探增强</span>
+          </span>
+        </a>
+        <fieldset class="sd-theme-switch" aria-label="外观模式切换">
+          <button type="button" :class="{ 'is-active': resolvedTheme === 'light' }" aria-label="切换浅色模式" @click="setThemeMode('light')">
+            <AppIcon name="sun" :size="14" />
+            <span>浅色</span>
           </button>
-
-          <button type="button" class="zen-metric-card interactive" :class="{ selected: tab === 'done' }" @click="tab = 'done'">
-            <div class="zen-metric-head">
-              <span class="zen-icon zen-small-icon zen-icon-green"><AppIcon name="check" :size="16" /></span>
-              <span>已完成</span>
-            </div>
-            <strong>{{ complete.length }}</strong>
-            <span class="zen-metric-sub">合计 {{ bytes(completedBytes) }}</span>
+          <button type="button" :class="{ 'is-active': resolvedTheme === 'dark' }" aria-label="切换深色模式" @click="setThemeMode('dark')">
+            <AppIcon name="moon" :size="14" />
+            <span>深色</span>
           </button>
+        </fieldset>
+      </div>
+    </aside>
 
-          <button type="button" class="zen-metric-card interactive" :class="{ selected: tab === 'error', danger: errors > 0 }" @click="tab = 'error'">
-            <div class="zen-metric-head">
-              <span class="zen-icon zen-small-icon zen-icon-orange"><AppIcon name="alert" :size="16" /></span>
-              <span>需要重试</span>
-            </div>
-            <strong>{{ errors }}</strong>
-            <span class="zen-metric-sub">{{ failedSegmentTasks.length ? `${failedSegmentTasks.length} 个可重试失败分片` : errors ? '查看失败原因并重试' : '全部任务正常' }}</span>
+    <!-- Main Workspace Column -->
+    <div class="sd-main">
+      <!-- Mobile Sticky Compact Header -->
+      <header class="sd-mobile-header">
+        <div class="sd-mobile-header-left">
+          <a class="sd-brand" href="/" aria-label="StreamDock 首页">
+            <span class="sd-brand-icon"><AppIcon name="bolt" :size="16" /></span>
+            <strong>StreamDock</strong>
+          </a>
+          <i class="sd-conn-dot" :style="{ background: connection === 'online' ? 'var(--green)' : connection === 'connecting' ? 'var(--amber)' : 'var(--red)' }" :title="connection === 'online' ? '服务已连接' : connection === 'connecting' ? '正在连接' : '服务未连接'" />
+        </div>
+        <div class="sd-mobile-header-right">
+          <span class="sd-speed-pill">↓ {{ bytes(speed) }}/s</span>
+          <button type="button" class="icon-btn" :aria-label="resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'" @click="toggleTheme">
+            <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="18" />
           </button>
-        </section>
+        </div>
+      </header>
 
-        <section id="task-panel" class="zen-panel" role="tabpanel" :aria-labelledby="`${tab}-tab`" :aria-busy="loading">
-          <div class="zen-panel-head">
-            <div class="zen-panel-title">
-              <span class="zen-icon zen-section-icon zen-icon-blue"><AppIcon name="arrow" :size="18" /></span>
-              <div>
-                <h2>下载任务</h2>
-                <p>视频、字幕与网页媒体集中管理</p>
-              </div>
+      <main id="main-content" class="sd-container" tabindex="-1">
+        <div v-if="connection === 'offline' && !loginOpen" class="sd-offline-banner" role="status">
+          <AppIcon name="alert" :size="16" />
+          <span>服务连接已断开，正在自动重连。</span>
+          <button type="button" class="btn btn-sm btn-secondary" @click="connect(); load()">重新连接</button>
+        </div>
+
+        <!-- ==================== TASKS VIEW ==================== -->
+        <template v-if="view === 'tasks'">
+          <div class="sd-topbar">
+            <div class="sd-page-title">
+              <h1>任务概览</h1>
+              <p>HLS 流媒体、直链文件与字幕集中管理</p>
             </div>
-
-            <div class="zen-panel-controls">
-              <div class="zen-segmented" role="tablist" aria-label="任务分类" @keydown="navigateTabs">
-                <button id="active-tab" type="button" role="tab" :tabindex="tab === 'active' ? 0 : -1" :aria-selected="tab === 'active'" :class="{ 'is-active': tab === 'active' }" aria-controls="task-panel" @click="tab = 'active'">进行中 <span>{{ active.length }}</span></button>
-                <button id="done-tab" type="button" role="tab" :tabindex="tab === 'done' ? 0 : -1" :aria-selected="tab === 'done'" :class="{ 'is-active': tab === 'done' }" aria-controls="task-panel" @click="tab = 'done'">已完成 <span>{{ complete.length }}</span></button>
-                <button id="error-tab" type="button" role="tab" :tabindex="tab === 'error' ? 0 : -1" :aria-selected="tab === 'error'" :class="{ 'is-active': tab === 'error' }" aria-controls="task-panel" @click="tab = 'error'">失败 <span>{{ errors }}</span></button>
-              </div>
-              <label class="zen-search">
-                <AppIcon name="search" :size="16" />
-                <input v-model="search" type="search" placeholder="搜索文件名或链接" aria-label="搜索下载任务" />
+            <div class="sd-topbar-actions">
+              <label class="sd-search">
+                <AppIcon name="search" :size="15" />
+                <input v-model="search" type="search" placeholder="搜索文件名或链接…" aria-label="搜索下载任务" />
               </label>
+              <button type="button" class="btn btn-secondary" aria-label="打开网页提取" @click="newDownload('extract')">
+                <AppIcon name="link" :size="15" />
+                <span>网页提取</span>
+              </button>
+              <button type="button" class="btn btn-primary" @click="newDownload('download')">
+                <AppIcon name="plus" :size="15" />
+                <span>新建下载</span>
+              </button>
             </div>
           </div>
 
-          <fieldset class="zen-toolbar" :class="{ 'has-selection': selectedTasks.length }">
-            <legend class="sr-only">批量操作</legend>
-            <label class="task-checkbox select-all">
-              <input type="checkbox" :checked="allSelected" :indeterminate="selectedTasks.length > 0 && !allSelected" :disabled="!visible.length || batchBusy || loading || pending.size > 0" aria-label="全选当前列表" @change="toggleAll" />
-              <span>{{ selectedTasks.length ? `已选 ${selectedTasks.length} 项` : '全选' }}</span>
-            </label>
-
-            <template v-if="selectedTasks.length">
-              <div class="selection-actions">
-                <button v-if="tab !== 'done'" type="button" class="toolbar-button" :disabled="batchBusy || !batchTargets('resume', true).length" @click="batch('resume', true)"><AppIcon name="resume" :size="15" />继续 / 重试 <span>{{ batchTargets('resume', true).length }}</span></button>
-                <button v-if="tab !== 'done'" type="button" class="toolbar-button" :disabled="batchBusy || !batchTargets('pause', true).length" @click="batch('pause', true)"><AppIcon name="pause" :size="15" />暂停 <span>{{ batchTargets('pause', true).length }}</span></button>
-                <button v-if="batchTargets('retry-failed', true).length" type="button" class="toolbar-button retry-all" :disabled="batchBusy" @click="batch('retry-failed', true)"><AppIcon name="retry" :size="15" />仅重试失败分片</button>
-                <button type="button" class="toolbar-button remove-button" :disabled="batchBusy || pending.size > 0" @click="remove(selectedTasks)"><AppIcon name="trash" :size="15" />移除所选</button>
+          <section class="sd-metrics" aria-label="运行指标">
+            <div class="sd-metric-card">
+              <div class="sd-metric-head">
+                <span class="sd-metric-head-left">
+                  <AppIcon name="activity" :size="14" />
+                  <span>实时速率</span>
+                </span>
+                <span class="sd-pill blue">并发 {{ running }}/{{ config.maxDownloads }}</span>
               </div>
-              <span v-if="batchBusy" class="batch-progress" role="status"><span class="spinner mini" />处理中…</span>
-              <button type="button" class="toolbar-button clear-selection" :disabled="batchBusy" @click="selected.clear()"><AppIcon name="close" :size="14" />取消选择</button>
-            </template>
-
-            <template v-else>
-              <span class="selection-hint">勾选任务以批量操作</span>
-              <div class="batch-actions">
-                <template v-if="tab !== 'done'">
-                  <button type="button" class="toolbar-button" :disabled="!batchTargets('resume').length || batchBusy" @click="batch('resume')"><AppIcon name="resume" :size="15" />全部继续</button>
-                  <button type="button" class="toolbar-button" :disabled="!batchTargets('pause').length || batchBusy" @click="batch('pause')"><AppIcon name="pause" :size="15" />全部暂停</button>
-                  <button v-if="failedSegmentTasks.length" type="button" class="toolbar-button retry-all" :disabled="batchBusy" @click="batch('retry-failed')"><AppIcon name="retry" :size="15" />重试失败分片</button>
-                </template>
-                <span v-else class="completed-note"><AppIcon name="check" :size="15" />可保存至当前设备</span>
-              </div>
-            </template>
-          </fieldset>
-
-          <div class="zen-task-list">
-            <div v-if="loading" class="loading-state" role="status">
-              <div v-for="n in 3" :key="n" class="zen-skeleton-card"><span /><span /><span /></div>
-              <p>正在同步下载任务…</p>
+              <strong class="sd-metric-value">↓ {{ bytes(speed) }}<small>/s</small></strong>
+              <span class="sd-metric-sub">{{ running ? `${running} 个任务正在高速拉取` : '当前队列空闲' }}</span>
+              <div class="sd-metric-track"><i :style="{ width: `${runningRatio}%` }" /></div>
             </div>
 
-            <div v-else-if="!visible.length" class="zen-empty">
-              <span class="zen-icon zen-icon-blue zen-empty-icon"><AppIcon :name="search ? 'search' : 'arrow'" :size="24" /></span>
-              <h3>{{ search ? '没有找到相关任务' : tab === 'done' ? '暂无已完成的下载' : tab === 'error' ? '没有失败的任务' : '暂无下载任务' }}</h3>
-              <p>{{ search ? '试试其他文件名或链接' : tab === 'done' ? '下载完成的文件会显示在这里' : tab === 'error' ? '下载失败时，可在这里仅重试失败的分片' : '添加 M3U8、视频或字幕直链，开始下载' }}</p>
-              <button v-if="!search && tab === 'active'" type="button" class="button primary" @click="newDownload('download')"><AppIcon name="plus" :size="16" />新建下载</button>
-              <button v-else-if="search" type="button" class="button secondary" @click="search = ''">清除搜索</button>
-            </div>
-
-            <article
-              v-for="task in visible"
-              v-else
-              :key="task.url"
-              class="zen-task-card"
-              :class="{ completed: task.status === 'done', failed: task.status === 'error', 'row-selected': selected.has(task.url) }"
-            >
-              <div class="task-main">
-                <label class="task-checkbox">
-                  <input type="checkbox" :checked="selected.has(task.url)" :disabled="batchBusy || pending.has(task.url)" :aria-label="`选择 ${name(task)}`" @change="toggleTask(task.url)" />
-                  <span class="sr-only">选择 {{ name(task) }}</span>
-                </label>
-                <span class="zen-format-badge" :class="`tone-${formatTone(task)}`">{{ kind(task) }}</span>
-                <div class="file-description">
-                  <button type="button" class="file-name" :title="name(task)" @click="details(task)">{{ name(task) }}</button>
-                  <span class="file-source">{{ taskSource(task) }}<template v-if="task.startTime"> · {{ formatTime(task.endTime || task.startTime) }}</template></span>
-                </div>
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'active' }" @click="tab = 'active'">
+              <div class="sd-metric-head">
+                <span class="sd-metric-head-left">
+                  <AppIcon name="layers" :size="14" />
+                  <span>进行中</span>
+                </span>
+                <span class="sd-pill neutral">活动队列</span>
               </div>
+              <strong class="sd-metric-value">{{ active.length }}</strong>
+              <span class="sd-metric-sub">{{ running }} 下载中 · {{ Math.max(0, active.length - running) }} 排队或暂停</span>
+              <div class="sd-metric-track"><i :style="{ width: active.length ? `${Math.max(12, runningRatio)}%` : '0%' }" /></div>
+            </button>
 
-              <div class="task-progress">
-                <div class="progress-line">
-                  <div class="progress-track" role="progressbar" :aria-label="`${name(task)} ${label(task)}`" :aria-valuenow="progress(task)" aria-valuemin="0" aria-valuemax="100">
-                    <div :style="{ width: `${progress(task)}%` }" />
-                  </div>
-                  <span>{{ progress(task) }}%</span>
-                </div>
-                <div v-if="isFile(task)" class="fragment-link static">
-                  <AppIcon name="file" :size="13" />
-                  <span>{{ bytes(task.downloadedSize) }} / {{ task.size ? bytes(task.size) : '总大小未知' }}</span>
-                </div>
-                <button v-else type="button" class="fragment-link" :aria-label="detailLabel(task)" @click="details(task)">
-                  <AppIcon name="info" :size="13" />
-                  <span>{{ task.tsSuccess || 0 }}/{{ task.tsCount || '—' }} 分片</span>
-                  <b v-if="task.tsFailed" class="failure-number">{{ task.tsFailed }} 失败</b>
-                  <span class="progress-size">· {{ bytes(task.downloadedSize) }}</span>
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'done' }" @click="tab = 'done'">
+              <div class="sd-metric-head">
+                <span class="sd-metric-head-left">
+                  <AppIcon name="check" :size="14" />
+                  <span>已完成</span>
+                </span>
+                <span class="sd-pill green">可保存</span>
+              </div>
+              <strong class="sd-metric-value">{{ complete.length }}</strong>
+              <span class="sd-metric-sub">合计 {{ bytes(completedBytes) }}</span>
+              <div class="sd-metric-track green"><i :style="{ width: complete.length ? '100%' : '0%' }" /></div>
+            </button>
+
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'error', danger: errors > 0 }" @click="tab = 'error'">
+              <div class="sd-metric-head">
+                <span class="sd-metric-head-left">
+                  <AppIcon name="alert" :size="14" />
+                  <span>需要重试</span>
+                </span>
+                <span class="sd-pill" :class="errors > 0 ? 'red' : 'neutral'">{{ errors > 0 ? '待处理' : '正常' }}</span>
+              </div>
+              <strong class="sd-metric-value">{{ errors }}</strong>
+              <span class="sd-metric-sub">{{ failedSegmentTasks.length ? `${failedSegmentTasks.length} 个任务可仅重试失败分片` : errors ? '查看失败原因并重试' : '全部任务运行正常' }}</span>
+              <div class="sd-metric-track red"><i :style="{ width: errors > 0 ? '100%' : '0%' }" /></div>
+            </button>
+          </section>
+
+          <!-- First-Time Onboarding Empty State -->
+          <section v-if="!loading && !all.length && !search && tab === 'active'" class="sd-panel sd-onboarding" aria-label="欢迎引导">
+            <span class="sd-empty-icon"><AppIcon name="bolt" :size="24" /></span>
+            <h2>欢迎使用 StreamDock</h2>
+            <p>集中管理 HLS / M3U8 流媒体、直链文件、RSS 自动追更与 Emby NFO 刮削。</p>
+            <div class="sd-onboarding-grid">
+              <div class="sd-onboard-card">
+                <strong>新建下载</strong>
+                <p>粘贴 M3U8、MP4、VTT 或抖音 / 微博 / 皮皮虾分享链接，支持批量添加。</p>
+                <button type="button" class="btn btn-primary btn-sm" @click="newDownload('download')">
+                  <AppIcon name="plus" :size="14" />
+                  <span>新建下载</span>
                 </button>
-                <p v-if="task.status === 'error' && task.errmsg" class="task-error" :title="task.errmsg">{{ task.errmsg }}</p>
-                <p v-else-if="task.phase === 'merging' && task.status === 'resume'" class="task-merge-note">{{ task.mergeMessage || '等待合并' }}</p>
+              </div>
+              <div class="sd-onboard-card">
+                <strong>网页媒体提取</strong>
+                <p>有限深度嗅探网页与播放器 iframe 中的视频与字幕，不执行远程脚本。</p>
+                <button type="button" class="btn btn-secondary btn-sm" @click="newDownload('extract')">
+                  <AppIcon name="link" :size="14" />
+                  <span>开始提取</span>
+                </button>
+              </div>
+              <div class="sd-onboard-card">
+                <strong>RSS 自动追更</strong>
+                <p>定时拉取全量 RSS 或 HTML 列表，下载完成后自动精准生成 Emby NFO 与海报。</p>
+                <button type="button" class="btn btn-secondary btn-sm" @click="openRss(false)">
+                  <AppIcon name="rss" :size="14" />
+                  <span>前往订阅中心</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Main Task Panel -->
+          <section v-else id="task-panel" class="sd-panel" role="tabpanel" :aria-labelledby="`${tab}-tab`" :aria-busy="loading">
+            <div class="sd-panel-head">
+              <div class="sd-segmented" role="tablist" aria-label="任务分类" @keydown="navigateTabs">
+                <button id="active-tab" type="button" role="tab" :tabindex="tab === 'active' ? 0 : -1" :aria-selected="tab === 'active'" :class="{ 'is-active': tab === 'active' }" aria-controls="task-panel" @click="tab = 'active'">
+                  进行中 <span class="seg-count">{{ active.length }}</span>
+                </button>
+                <button id="done-tab" type="button" role="tab" :tabindex="tab === 'done' ? 0 : -1" :aria-selected="tab === 'done'" :class="{ 'is-active': tab === 'done' }" aria-controls="task-panel" @click="tab = 'done'">
+                  已完成 <span class="seg-count">{{ complete.length }}</span>
+                </button>
+                <button id="error-tab" type="button" role="tab" :tabindex="tab === 'error' ? 0 : -1" :aria-selected="tab === 'error'" :class="{ 'is-active': tab === 'error', 'is-danger': errors > 0 }" aria-controls="task-panel" @click="tab = 'error'">
+                  失败 <span class="seg-count">{{ errors }}</span>
+                </button>
               </div>
 
-              <div class="task-tail">
-                <div class="task-telemetry">
-                  <span v-if="task.status === 'resume' && task.phase === 'downloading'" class="zen-rate-pill">
-                    ↓ {{ task.speedDesc || '0 B/s' }} · 剩余 {{ eta(task.remainingTime) }}
-                  </span>
-                  <span
-                    v-if="task.status === 'done' && task.scrapeStatus && task.scrapeStatus !== 'idle'"
-                    class="zen-nfo-pill"
-                    :class="task.scrapeStatus"
-                    :title="task.scrapeStatus === 'done' ? task.nfoPath : task.scrapeStatus === 'error' ? task.scrapeMessage : '正在刮削 NFO 与封面'"
-                  >
-                    <span v-if="task.scrapeStatus === 'scraping'" class="spinner mini" />
-                    {{ task.scrapeStatus === 'done' ? 'NFO 已生成' : task.scrapeStatus === 'error' ? 'NFO 失败' : '生成 NFO 中' }}
-                  </span>
-                  <span class="zen-status" :class="[task.status, { merging: task.phase === 'merging' && task.status === 'resume' }]">
-                    <span v-if="task.status === 'resume' && task.phase === 'merging'" class="spinner mini" />
-                    {{ label(task) }}
-                  </span>
+              <div class="sd-toolbar-right">
+                <template v-if="tab !== 'done'">
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="!batchTargets('pause').length || batchBusy" @click="batch('pause')">
+                    <AppIcon name="pause" :size="13" /><span>全部暂停</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="!batchTargets('resume').length || batchBusy" @click="batch('resume')">
+                    <AppIcon name="resume" :size="13" /><span>全部继续</span>
+                  </button>
+                  <button v-if="failedSegmentTasks.length" type="button" class="btn btn-sm btn-soft-accent" :disabled="batchBusy" @click="batch('retry-failed')">
+                    <AppIcon name="retry" :size="13" /><span>仅重试失败分片</span>
+                  </button>
+                </template>
+                <span v-else class="sd-selection-hint">点击下载按钮可保存至当前设备</span>
+              </div>
+            </div>
+
+            <fieldset class="sd-panel-toolbar" :class="{ 'has-selection': selectedTasks.length }">
+              <legend class="sr-only">批量操作</legend>
+              <div class="sd-toolbar-left">
+                <label class="task-checkbox">
+                  <input type="checkbox" :checked="allSelected" :indeterminate="selectedTasks.length > 0 && !allSelected" :disabled="!visible.length || batchBusy || loading || pending.size > 0" aria-label="全选当前列表" @change="toggleAll" />
+                  <span>{{ selectedTasks.length ? `已选 ${selectedTasks.length} 项` : '全选' }}</span>
+                </label>
+                <span v-if="!selectedTasks.length" class="sd-selection-hint">勾选任务可进行批量操作</span>
+              </div>
+
+              <div v-if="selectedTasks.length" class="sd-toolbar-right">
+                <span v-if="batchBusy" class="sd-selection-hint" role="status"><span class="spinner mini" /> 处理中…</span>
+                <button v-if="tab !== 'done'" type="button" class="btn btn-sm btn-secondary" :disabled="batchBusy || !batchTargets('resume', true).length" @click="batch('resume', true)">
+                  <AppIcon name="resume" :size="13" />继续 / 重试 ({{ batchTargets('resume', true).length }})
+                </button>
+                <button v-if="tab !== 'done'" type="button" class="btn btn-sm btn-secondary" :disabled="batchBusy || !batchTargets('pause', true).length" @click="batch('pause', true)">
+                  <AppIcon name="pause" :size="13" />暂停 ({{ batchTargets('pause', true).length }})
+                </button>
+                <button v-if="batchTargets('retry-failed', true).length" type="button" class="btn btn-sm btn-soft-accent" :disabled="batchBusy" @click="batch('retry-failed', true)">
+                  <AppIcon name="retry" :size="13" />仅重试失败分片
+                </button>
+                <button type="button" class="btn btn-sm btn-soft-danger" :disabled="batchBusy || pending.size > 0" @click="remove(selectedTasks)">
+                  <AppIcon name="trash" :size="13" />移除所选
+                </button>
+                <button type="button" class="btn btn-sm btn-ghost" :disabled="batchBusy" @click="selected.clear()">取消选择</button>
+              </div>
+            </fieldset>
+
+            <div class="sd-task-list">
+              <div v-if="loading" class="sd-loading-state" role="status">
+                <div v-for="n in 3" :key="n" class="sd-skeleton-card">
+                  <span class="sd-skeleton-bar w-60" />
+                  <span class="sd-skeleton-bar w-40" />
+                  <span class="sd-skeleton-bar w-90" />
+                </div>
+                <p>正在同步下载任务…</p>
+              </div>
+
+              <div v-else-if="!visible.length" class="sd-empty">
+                <span class="sd-empty-icon"><AppIcon :name="search ? 'search' : 'arrow'" :size="22" /></span>
+                <h3>{{ search ? '没有找到相关任务' : tab === 'done' ? '暂无已完成的下载' : tab === 'error' ? '没有失败的任务' : '暂无进行中的任务' }}</h3>
+                <p>{{ search ? '试试其他文件名或链接关键词' : tab === 'done' ? '下载完成的文件会显示在这里' : tab === 'error' ? '下载失败时，可在这里仅重试失败的分片' : '点击右上角「新建下载」添加 M3U8、视频或字幕直链' }}</p>
+                <button v-if="search" type="button" class="btn btn-secondary" @click="search = ''">清除搜索</button>
+                <button v-else-if="tab === 'active'" type="button" class="btn btn-primary" @click="newDownload('download')">
+                  <AppIcon name="plus" :size="15" /><span>新建下载</span>
+                </button>
+              </div>
+
+              <article
+                v-for="task in visible"
+                v-else
+                :key="task.url"
+                class="sd-task-row"
+                :class="{ completed: task.status === 'done', failed: task.status === 'error', 'row-selected': selected.has(task.url) }"
+              >
+                <div class="sd-task-check">
+                  <label class="task-checkbox">
+                    <input type="checkbox" :checked="selected.has(task.url)" :disabled="batchBusy || pending.has(task.url)" :aria-label="`选择 ${name(task)}`" @change="toggleTask(task.url)" />
+                    <span class="sr-only">选择 {{ name(task) }}</span>
+                  </label>
                 </div>
 
-                <div class="task-actions">
-                  <button type="button" class="icon-button" :aria-label="detailLabel(task)" :title="isFile(task) ? '下载详情' : '分片详情'" @click="details(task)"><AppIcon name="info" :size="17" /></button>
-                  <button
-                    v-if="task.status === 'done' && task.scrapeMeta?.pageUrl"
-                    type="button"
-                    class="icon-button"
-                    :disabled="pending.has(task.url) || task.scrapeStatus === 'scraping'"
-                    :aria-label="`重新刮削 ${name(task)} 的 NFO`"
-                    title="重刮 NFO"
-                    @click="retryTaskScrape(task)"
-                  ><AppIcon name="film" :size="16" /></button>
-                  <a v-if="task.status === 'done'" class="icon-button" :href="fileUrl(task)" :aria-label="`保存 ${name(task)}`" title="保存文件" download><AppIcon name="arrow" :size="17" /></a>
-                  <button v-else-if="['resume', 'pending'].includes(task.status)" type="button" class="icon-button" :disabled="pending.has(task.url)" :aria-label="`暂停 ${name(task)}`" title="暂停" @click="action(task, 'pause')"><AppIcon name="pause" :size="17" /></button>
-                  <button v-else type="button" class="icon-button" :disabled="pending.has(task.url)" :aria-label="task.status === 'error' && task.tsFailed && task.hasSegmentDetails ? `仅重试 ${name(task)} 的失败分片` : `继续 ${name(task)}`" :title="task.status === 'error' && task.tsFailed && task.hasSegmentDetails ? '仅重试失败分片' : '继续下载'" @click="action(task, task.status === 'error' && task.tsFailed && task.hasSegmentDetails ? 'retry-failed' : 'resume')"><AppIcon :name="task.status === 'error' ? 'retry' : 'resume'" :size="17" /></button>
-                  <button v-if="!task.browserCapture && ['pause', 'error'].includes(task.status)" type="button" class="icon-button" :aria-label="`编辑 ${name(task)} 的请求头`" title="编辑请求头" @click="edit(task)"><AppIcon name="edit" :size="16" /></button>
-                  <button type="button" class="icon-button remove-button" :aria-label="`移除 ${name(task)}`" title="移除任务" :disabled="batchBusy || pending.has(task.url)" @click="remove([task])"><AppIcon name="trash" :size="17" /></button>
+                <div class="sd-task-body">
+                  <div class="sd-task-title-row">
+                    <span class="sd-pill" :class="formatTone(task)">{{ kind(task) }}</span>
+                    <button type="button" class="sd-file-name" :title="name(task)" @click="details(task)">{{ name(task) }}</button>
+                  </div>
+
+                  <div class="sd-task-meta-row">
+                    <span>{{ taskSource(task) }}</span>
+                    <span v-if="task.startTime">· {{ formatTime(task.endTime || task.startTime) }}</span>
+                    <template v-if="isFile(task)">
+                      <span>· {{ bytes(task.downloadedSize) }} / {{ task.size ? bytes(task.size) : '总大小未知' }}</span>
+                    </template>
+                    <button v-else type="button" class="sd-meta-link" :aria-label="detailLabel(task)" @click="details(task)">
+                      <span>· {{ task.tsSuccess || 0 }}/{{ task.tsCount || '—' }} 分片</span>
+                      <b v-if="task.tsFailed" class="sd-fail-num">· {{ task.tsFailed }} 失败</b>
+                      <span>· {{ bytes(task.downloadedSize) }}</span>
+                    </button>
+                  </div>
+
+                  <div class="sd-progress-row">
+                    <div class="sd-progress-track" role="progressbar" :aria-label="`${name(task)} ${label(task)}`" :aria-valuenow="progress(task)" aria-valuemin="0" aria-valuemax="100">
+                      <div class="sd-progress-fill" :class="{ done: task.status === 'done', error: task.status === 'error', merging: task.phase === 'merging' && task.status === 'resume' }" :style="{ width: `${progress(task)}%` }" />
+                    </div>
+                    <span class="sd-progress-pct">{{ progress(task) }}%</span>
+                  </div>
+
+                  <p v-if="task.status === 'error' && task.errmsg" class="sd-task-error-note" :title="task.errmsg">
+                    <AppIcon name="alert" :size="13" />
+                    <span>{{ task.errmsg }}</span>
+                  </p>
+                  <p v-else-if="task.phase === 'merging' && task.status === 'resume'" class="sd-task-merge-note">
+                    {{ task.mergeMessage || 'FFmpeg 正在封装合并…' }}
+                  </p>
                 </div>
-              </div>
-            </article>
+
+                <div class="sd-task-tail">
+                  <div class="sd-task-telemetry">
+                    <div class="sd-task-badges">
+                      <span
+                        v-if="task.status === 'done' && task.scrapeStatus && task.scrapeStatus !== 'idle'"
+                        class="sd-pill"
+                        :class="task.scrapeStatus === 'done' ? 'green' : task.scrapeStatus === 'error' ? 'red' : 'blue'"
+                        :title="task.scrapeStatus === 'done' ? task.nfoPath : task.scrapeStatus === 'error' ? task.scrapeMessage : '正在刮削 NFO 与封面'"
+                      >
+                        <span v-if="task.scrapeStatus === 'scraping'" class="spinner mini" />
+                        {{ task.scrapeStatus === 'done' ? 'NFO 已生成' : task.scrapeStatus === 'error' ? 'NFO 失败' : '生成 NFO 中' }}
+                      </span>
+                      <span class="sd-pill" :class="[task.status, { merging: task.phase === 'merging' && task.status === 'resume' }]">
+                        <span v-if="task.status === 'resume' && task.phase === 'merging'" class="spinner mini" />
+                        {{ label(task) }}
+                      </span>
+                    </div>
+                    <span v-if="task.status === 'resume' && task.phase === 'downloading'" class="sd-rate-text">
+                      ↓ {{ task.speedDesc || '0 B/s' }} · 余 {{ eta(task.remainingTime) }}
+                    </span>
+                  </div>
+
+                  <div class="sd-task-actions">
+                    <button
+                      v-if="task.status === 'error' && task.tsFailed && task.hasSegmentDetails"
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      :disabled="pending.has(task.url)"
+                      :aria-label="`仅重试 ${name(task)} 的失败分片`"
+                      @click="action(task, 'retry-failed')"
+                    >
+                      <AppIcon name="retry" :size="13" /><span>仅重试失败分片</span>
+                    </button>
+                    <button type="button" class="icon-btn" :aria-label="detailLabel(task)" :title="isFile(task) ? '下载详情' : '分片详情'" @click="details(task)">
+                      <AppIcon :name="isFile(task) ? 'info' : 'grid'" :size="16" />
+                    </button>
+                    <button
+                      v-if="task.status === 'done' && task.scrapeMeta?.pageUrl"
+                      type="button"
+                      class="icon-btn"
+                      :disabled="pending.has(task.url) || task.scrapeStatus === 'scraping'"
+                      :aria-label="`重新刮削 ${name(task)} 的 NFO`"
+                      title="重刮 NFO"
+                      @click="retryTaskScrape(task)"
+                    >
+                      <AppIcon name="film" :size="16" />
+                    </button>
+                    <a v-if="task.status === 'done'" class="icon-btn" :href="fileUrl(task)" :aria-label="`保存 ${name(task)}`" title="保存文件" download>
+                      <AppIcon name="arrow" :size="16" />
+                    </a>
+                    <button v-else-if="['resume', 'pending'].includes(task.status)" type="button" class="icon-btn" :disabled="pending.has(task.url)" :aria-label="`暂停 ${name(task)}`" title="暂停" @click="action(task, 'pause')">
+                      <AppIcon name="pause" :size="16" />
+                    </button>
+                    <button v-else-if="!(task.status === 'error' && task.tsFailed && task.hasSegmentDetails)" type="button" class="icon-btn" :disabled="pending.has(task.url)" :aria-label="`继续 ${name(task)}`" title="继续下载" @click="action(task, 'resume')">
+                      <AppIcon :name="task.status === 'error' ? 'retry' : 'resume'" :size="16" />
+                    </button>
+                    <button v-if="!task.browserCapture && ['pause', 'error'].includes(task.status)" type="button" class="icon-btn" :aria-label="`编辑 ${name(task)} 的请求头`" title="编辑请求头" @click="edit(task)">
+                      <AppIcon name="edit" :size="15" />
+                    </button>
+                    <button type="button" class="icon-btn danger" :aria-label="`移除 ${name(task)}`" title="移除任务" :disabled="batchBusy || pending.has(task.url)" @click="remove([task])">
+                      <AppIcon name="trash" :size="16" />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <footer class="sd-panel-foot">
+              <span>共 {{ visible.length }} 个任务<span v-if="running"> · {{ running }} 个正在运行</span></span>
+              <span class="sd-total-speed">总速率 ↓ {{ bytes(speed) }}/s</span>
+            </footer>
+          </section>
+        </template>
+
+        <!-- ==================== RSS VIEW ==================== -->
+        <template v-else-if="view === 'rss'">
+          <div class="sd-topbar">
+            <div class="sd-page-title">
+              <h1>RSS 订阅中心</h1>
+              <p>全量拉取 RSS / Atom 与公开 HTML 列表页，支持规则过滤与自动 Emby NFO</p>
+            </div>
+            <div class="sd-topbar-actions">
+              <button type="button" class="btn btn-primary" :disabled="connection !== 'online'" @click="openRssEditor(null)">
+                <AppIcon name="plus" :size="15" />
+                <span>添加订阅源</span>
+              </button>
+            </div>
           </div>
 
-          <footer class="zen-panel-foot">
-            <span>共 {{ visible.length }} 个任务<span v-if="running"> · {{ running }} 个正在运行</span></span>
-            <span class="total-speed"><AppIcon name="arrow" :size="13" />{{ bytes(speed) }}/s</span>
-          </footer>
-        </section>
-      </template>
-
-      <template v-else-if="view === 'rss'">
-        <h1 class="zc-sr-only">RSS 订阅中心</h1>
-
-        <div class="zen-rss-view">
-          <div v-if="!rssSources.length" class="zen-panel zen-empty">
-            <span class="zen-icon zen-icon-orange zen-empty-icon"><AppIcon name="rss" :size="24" /></span>
+          <div v-if="!rssSources.length" class="sd-panel sd-empty">
+            <span class="sd-empty-icon amber"><AppIcon name="rss" :size="24" /></span>
             <h3>暂无 RSS 订阅源</h3>
             <p>支持拉取上游完整 RSS（不限 500 条）或公开 HTML 列表页；下载完成后自动绑定详情页精准生成 Emby NFO 与 2:3 竖版海报。</p>
-            <button type="button" class="button primary" :disabled="connection !== 'online'" @click="openRssEditor(null)">
-              <AppIcon name="plus" :size="16" />
+            <button type="button" class="btn btn-primary" :disabled="connection !== 'online'" @click="openRssEditor(null)">
+              <AppIcon name="plus" :size="15" />
               <span>添加 RSS 订阅源</span>
             </button>
           </div>
 
-          <div v-else class="zen-rss-shell" :class="{ 'mobile-detail': rssDetailOpen }">
-            <aside class="zen-panel zen-rss-sidebar" aria-label="订阅源列表">
-              <div class="zen-rss-sidehead">
-                <div class="zen-rss-sidetitle">
+          <div v-else class="sd-rss-shell" :class="{ 'mobile-detail': rssDetailOpen }">
+            <aside class="sd-panel sd-rss-sidebar" aria-label="订阅源列表">
+              <div class="sd-rss-sidehead">
+                <div class="sd-rss-sidetitle">
                   <span>订阅源</span>
-                  <small>{{ rssSources.length }}</small>
+                  <span class="sd-pill neutral">{{ rssSources.length }}</span>
                 </div>
-                <button type="button" class="button secondary" :disabled="connection !== 'online'" @click="openRssEditor(null)">
-                  <AppIcon name="plus" :size="15" />
-                  <span>添加</span>
+                <button type="button" class="btn btn-sm btn-secondary" :disabled="connection !== 'online'" @click="openRssEditor(null)">
+                  <AppIcon name="plus" :size="13" /><span>添加</span>
                 </button>
               </div>
 
-              <div class="zen-rss-sourcelist">
+              <div class="sd-rss-sourcelist">
                 <button
                   v-for="src in rssSources"
                   :key="src.id"
                   type="button"
-                  class="zen-rss-source"
+                  class="sd-rss-source"
                   :class="{ 'is-error': !!src.lastError }"
                   :aria-current="activeRssSource?.id === src.id ? 'true' : undefined"
                   @click="selectRssSource(src.id)"
                 >
-                  <span class="zen-icon zen-small-icon" :class="src.lastError ? 'zen-icon-orange' : 'zen-icon-blue'">
+                  <span class="sd-card-icon" :class="src.lastError ? 'red' : 'blue'" style="width: 30px; height: 30px; border-radius: 8px">
                     <AppIcon name="rss" :size="15" />
                   </span>
-                  <span class="zen-rss-source-copy">
+                  <span class="sd-rss-source-copy">
                     <strong>{{ src.name }}</strong>
                     <span>{{ rssSourceSubline(src) }}</span>
                   </span>
-                  <span v-if="src.unreadCount > 0" class="zen-rss-source-unread">{{ src.unreadCount }}</span>
+                  <span v-if="src.unreadCount > 0" class="sd-pill blue">{{ src.unreadCount }}</span>
                 </button>
               </div>
             </aside>
 
-            <section v-if="activeRssSource" class="zen-panel zen-rss-main" aria-label="订阅条目区">
-              <div class="zen-rss-backbar">
-                <button type="button" class="button secondary" @click="rssDetailOpen = false">
-                  <AppIcon name="back" :size="16" />
-                  <span>返回订阅源</span>
+            <section v-if="activeRssSource" class="sd-panel sd-rss-main" aria-label="订阅条目区">
+              <div class="sd-rss-backbar">
+                <button type="button" class="btn btn-sm btn-secondary" @click="rssDetailOpen = false">
+                  <AppIcon name="back" :size="15" /><span>返回订阅源</span>
                 </button>
               </div>
 
-              <div class="zen-rss-head">
-                <div class="zen-rss-titleblock">
-                  <div class="zen-rss-titleline">
+              <div class="sd-rss-head">
+                <div style="min-width: 0; flex: 1">
+                  <div class="sd-rss-titleline">
                     <h2>{{ activeRssSource.name }}</h2>
-                    <span class="zen-mode-badge" :class="activeRssSource.mode">{{ activeRssSource.mode === 'html' ? 'HTML' : 'RSS' }}</span>
-                    <span v-if="activeRssSource.autoDownload" class="zen-mode-badge auto">自动下载</span>
-                    <span v-if="activeRssSource.autoScrape" class="zen-mode-badge">自动 NFO</span>
+                    <span class="sd-pill neutral">{{ activeRssSource.mode === 'html' ? 'HTML' : 'RSS' }}</span>
+                    <span v-if="activeRssSource.autoDownload" class="sd-pill blue">自动下载</span>
+                    <span v-if="activeRssSource.autoScrape" class="sd-pill green">自动 NFO</span>
                   </div>
-                  <p class="zen-rss-sub">
+                  <p class="sd-rss-sub">
                     共 {{ activeRssSource.totalCount || 0 }} 条 · {{ activeRssSource.unreadCount || 0 }} 条新条目 · {{ activeRssSource.url }}
                   </p>
                 </div>
 
-                <div class="zen-rss-head-actions">
-                  <button
-                    type="button"
-                    class="button secondary"
-                    :disabled="rssRefreshingId === activeRssSource.id || connection !== 'online'"
-                    @click="refreshActiveRss"
-                  >
+                <div class="sd-rss-head-actions">
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="rssRefreshingId === activeRssSource.id || connection !== 'online'" @click="refreshActiveRss">
                     <span v-if="rssRefreshingId === activeRssSource.id" class="spinner mini" />
-                    <AppIcon v-else name="retry" :size="15" />
+                    <AppIcon v-else name="retry" :size="13" />
                     <span>{{ rssRefreshingId === activeRssSource.id ? '刷新中…' : '立即刷新' }}</span>
                   </button>
-                  <button
-                    type="button"
-                    class="button secondary"
-                    :disabled="rssActionBusy || !(rssItemsPage?.counts.new || activeRssSource.unreadCount) || connection !== 'online'"
-                    @click="markAllRssRead"
-                  >
-                    <AppIcon name="check" :size="15" />
-                    <span>全部标已读</span>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="rssActionBusy || !(rssItemsPage?.counts.new || activeRssSource.unreadCount) || connection !== 'online'" @click="markAllRssRead">
+                    <AppIcon name="check" :size="13" /><span>全部标已读</span>
                   </button>
-                  <button type="button" class="button secondary" :disabled="connection !== 'online'" @click="openRssEditor(activeRssSource)">
+                  <button type="button" class="icon-btn" title="编辑订阅源" aria-label="编辑订阅源" :disabled="connection !== 'online'" @click="openRssEditor(activeRssSource)">
                     <AppIcon name="edit" :size="15" />
-                    <span>编辑</span>
                   </button>
-                  <button type="button" class="button secondary" :disabled="connection !== 'online'" @click="openDeleteRss(activeRssSource)">
+                  <button type="button" class="icon-btn danger" title="删除订阅源" aria-label="删除订阅源" :disabled="connection !== 'online'" @click="openDeleteRss(activeRssSource)">
                     <AppIcon name="trash" :size="15" />
-                    <span>删除</span>
                   </button>
                 </div>
               </div>
 
-              <p v-if="activeRssSource.lastError" class="zen-rss-error-banner" role="alert">
+              <p v-if="activeRssSource.lastError" class="form-error" style="margin: 12px 18px 0" role="alert">
                 最近抓取失败：{{ activeRssSource.lastError }}
               </p>
 
-              <div class="zen-rss-controls">
-                <div class="zen-segmented zen-rss-tabs" role="tablist" aria-label="条目状态筛选">
+              <div class="sd-rss-controls">
+                <div class="sd-segmented sd-rss-tabs" role="tablist" aria-label="条目状态筛选">
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'all' }" @click="setRssStatusFilter('all')">
-                    全部 <span>{{ rssItemsPage?.counts.all ?? activeRssSource.totalCount ?? 0 }}</span>
+                    全部 <span class="seg-count">{{ rssItemsPage?.counts.all ?? activeRssSource.totalCount ?? 0 }}</span>
                   </button>
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'new' }" @click="setRssStatusFilter('new')">
-                    新条目 <span>{{ rssItemsPage?.counts.new ?? activeRssSource.unreadCount ?? 0 }}</span>
+                    新条目 <span class="seg-count">{{ rssItemsPage?.counts.new ?? activeRssSource.unreadCount ?? 0 }}</span>
                   </button>
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'downloaded' }" @click="setRssStatusFilter('downloaded')">
-                    已下载 <span>{{ rssItemsPage?.counts.downloaded ?? 0 }}</span>
+                    已下载 <span class="seg-count">{{ rssItemsPage?.counts.downloaded ?? 0 }}</span>
                   </button>
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'ignored' }" @click="setRssStatusFilter('ignored')">
-                    已忽略 <span>{{ rssItemsPage?.counts.ignored ?? 0 }}</span>
+                    已忽略 <span class="seg-count">{{ rssItemsPage?.counts.ignored ?? 0 }}</span>
                   </button>
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'filtered' }" @click="setRssStatusFilter('filtered')">
-                    已过滤 <span>{{ (rssItemsPage?.counts.filtered ?? 0) + (rssItemsPage?.counts.duplicateEpisode ?? 0) }}</span>
+                    已过滤 <span class="seg-count">{{ (rssItemsPage?.counts.filtered ?? 0) + (rssItemsPage?.counts.duplicateEpisode ?? 0) }}</span>
                   </button>
                   <button type="button" :class="{ 'is-active': rssStatusFilter === 'seed-skipped' }" @click="setRssStatusFilter('seed-skipped')">
-                    历史跳过 <span>{{ rssItemsPage?.counts.seedSkipped ?? 0 }}</span>
+                    历史跳过 <span class="seg-count">{{ rssItemsPage?.counts.seedSkipped ?? 0 }}</span>
                   </button>
                 </div>
 
-                <div class="zen-rss-search">
-                  <label class="zen-search">
-                    <AppIcon name="search" :size="16" />
-                    <input v-model="rssSearch" type="search" placeholder="搜索全量标题或标签" aria-label="搜索 RSS 条目" />
+                <div class="sd-rss-search">
+                  <label class="sd-search" style="min-width: 190px; height: 32px">
+                    <AppIcon name="search" :size="14" />
+                    <input v-model="rssSearch" type="search" placeholder="搜索全量标题或标签…" aria-label="搜索 RSS 条目" />
                   </label>
-                  <button type="button" class="button secondary" @click="toggleRssSort">
-                    <span>{{ rssSort === 'newest' ? '最新在前' : '最旧在前' }}</span>
+                  <button type="button" class="btn btn-sm btn-secondary" @click="toggleRssSort">
+                    {{ rssSort === 'newest' ? '最新在前' : '最旧在前' }}
                   </button>
                 </div>
               </div>
 
-              <fieldset v-if="rssItemsPage?.items.length" class="zen-toolbar" :class="{ 'has-selection': rssSelectedGuids.size }">
+              <fieldset v-if="rssItemsPage?.items.length" class="sd-panel-toolbar" :class="{ 'has-selection': rssSelectedGuids.size }">
                 <legend class="sr-only">批量操作订阅条目</legend>
-                <label class="task-checkbox select-all">
-                  <input
-                    type="checkbox"
-                    :checked="allRssSelected"
-                    :disabled="rssActionBusy || !(rssItemsPage?.items.length)"
-                    aria-label="全选本页条目"
-                    @change="toggleAllRssItems"
-                  />
-                  <span>{{ rssSelectedGuids.size ? `已选 ${rssSelectedGuids.size} 项` : '全选本页' }}</span>
-                </label>
-
-                <div v-if="rssSelectedGuids.size" class="selection-actions">
-                  <button
-                    type="button"
-                    class="button primary"
-                    :disabled="rssActionBusy || connection !== 'online'"
-                    @click="actRssItems([...rssSelectedGuids], 'download')"
-                  >
-                    <AppIcon name="arrow" :size="15" />
-                    <span>下载所选 ({{ rssSelectedGuids.size }})</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="button secondary"
-                    :disabled="rssActionBusy || connection !== 'online'"
-                    @click="actRssItems([...rssSelectedGuids], 'ignore')"
-                  >
-                    <AppIcon name="eyeOff" :size="15" />
-                    <span>忽略所选</span>
-                  </button>
-                  <button type="button" class="toolbar-button clear-selection" :disabled="rssActionBusy" @click="rssSelectedGuids.clear()">
-                    <AppIcon name="close" :size="14" />
-                    <span>取消选择</span>
-                  </button>
+                <div class="sd-toolbar-left">
+                  <label class="task-checkbox">
+                    <input type="checkbox" :checked="allRssSelected" :disabled="rssActionBusy || !(rssItemsPage?.items.length)" aria-label="全选本页条目" @change="toggleAllRssItems" />
+                    <span>{{ rssSelectedGuids.size ? `已选 ${rssSelectedGuids.size} 项` : '全选本页' }}</span>
+                  </label>
+                  <span v-if="!rssSelectedGuids.size" class="sd-selection-hint">勾选条目可批量下载或忽略</span>
                 </div>
-                <span v-else class="selection-hint">勾选条目可批量下载或忽略</span>
+                <div v-if="rssSelectedGuids.size" class="sd-toolbar-right">
+                  <button type="button" class="btn btn-sm btn-primary" :disabled="rssActionBusy || connection !== 'online'" @click="actRssItems([...rssSelectedGuids], 'download')">
+                    <AppIcon name="arrow" :size="13" /><span>下载所选 ({{ rssSelectedGuids.size }})</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="rssActionBusy || connection !== 'online'" @click="actRssItems([...rssSelectedGuids], 'ignore')">
+                    <AppIcon name="eyeOff" :size="13" /><span>忽略所选</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" :disabled="rssActionBusy" @click="rssSelectedGuids.clear()">取消选择</button>
+                </div>
               </fieldset>
 
-              <p v-if="rssItemsError" class="zen-rss-error-banner" role="alert">{{ rssItemsError }}</p>
+              <p v-if="rssItemsError" class="form-error" style="margin: 12px 18px 0" role="alert">{{ rssItemsError }}</p>
 
-              <div class="zen-rss-items">
-                <div v-if="rssItemsLoading && !rssItemsPage?.items.length" class="loading-state" role="status">
-                  <div v-for="n in 3" :key="n" class="zen-skeleton-card"><span /><span /><span /></div>
+              <div class="sd-rss-items">
+                <div v-if="rssItemsLoading && !rssItemsPage?.items.length" class="sd-loading-state" role="status">
+                  <div v-for="n in 3" :key="n" class="sd-skeleton-card">
+                    <span class="sd-skeleton-bar w-60" />
+                    <span class="sd-skeleton-bar w-40" />
+                  </div>
                   <p>正在加载订阅条目…</p>
                 </div>
 
-                <div v-else-if="!rssItemsPage?.items.length" class="zen-empty zen-empty-compact">
-                  <span class="zen-icon zen-icon-orange zen-empty-icon"><AppIcon name="rss" :size="22" /></span>
+                <div v-else-if="!rssItemsPage?.items.length" class="sd-empty">
+                  <span class="sd-empty-icon amber"><AppIcon name="rss" :size="22" /></span>
                   <h3>{{ rssSearch ? '没有匹配的订阅条目' : '暂无订阅条目' }}</h3>
                   <p>{{ rssSearch ? '可以换个关键词，或切换上方状态筛选标签后再试。' : '点击右上角「立即刷新」从上游拉取完整列表。' }}</p>
-                  <button v-if="rssSearch" type="button" class="button secondary" @click="rssSearch = ''">清除搜索</button>
-                  <button v-else type="button" class="button primary" :disabled="rssRefreshingId === activeRssSource.id" @click="refreshActiveRss">
-                    <AppIcon name="retry" :size="15" />
-                    <span>立即刷新</span>
+                  <button v-if="rssSearch" type="button" class="btn btn-secondary" @click="rssSearch = ''">清除搜索</button>
+                  <button v-else type="button" class="btn btn-primary" :disabled="rssRefreshingId === activeRssSource.id" @click="refreshActiveRss">
+                    <AppIcon name="retry" :size="14" /><span>立即刷新</span>
                   </button>
                 </div>
 
@@ -2384,67 +2472,42 @@ onBeforeUnmount(() => {
                   v-for="item in rssItemsPage.items"
                   v-else
                   :key="item.guid"
-                  class="zen-rss-item"
+                  class="sd-rss-item"
                   :class="{ 'row-selected': rssSelectedGuids.has(item.guid) }"
                 >
-                  <div class="zen-rss-item-top">
-                    <label class="task-checkbox">
-                      <input
-                        type="checkbox"
-                        :checked="rssSelectedGuids.has(item.guid)"
-                        :aria-label="`选择 ${item.title}`"
-                        @change="toggleRssGuid(item.guid)"
-                      />
+                  <div class="sd-rss-item-left">
+                    <label class="task-checkbox" style="margin-top: 2px">
+                      <input type="checkbox" :checked="rssSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleRssGuid(item.guid)" />
                       <span class="sr-only">选择 {{ item.title }}</span>
                     </label>
-                    <div class="zen-rss-item-body">
-                      <strong class="zen-rss-item-title">{{ item.title }}</strong>
-                      <div class="zen-rss-item-meta">
+                    <div class="sd-rss-item-body">
+                      <strong class="sd-rss-item-title">{{ item.title }}</strong>
+                      <div class="sd-rss-item-meta">
                         <span v-if="item.pubDate">{{ formatTime(item.pubDate) }}</span>
                         <span v-else-if="item.pubDateText">{{ item.pubDateText }}</span>
-                        <span v-if="item.episodeKey">剧集 {{ item.episodeKey }}</span>
-                        <span v-if="item.enclosureLength > 0">{{ bytes(item.enclosureLength) }}</span>
-                        <span>{{ host(item.link) }}</span>
+                        <span v-if="item.episodeKey">· 剧集 {{ item.episodeKey }}</span>
+                        <span v-if="item.enclosureLength > 0">· {{ bytes(item.enclosureLength) }}</span>
+                        <span>· {{ host(item.link) }}</span>
                       </div>
-                      <div v-if="item.tags.length" class="zen-rss-item-tags">
-                        <span v-for="tag in item.tags.slice(0, 5)" :key="tag" class="zen-rss-tag">{{ tag }}</span>
+                      <div v-if="item.tags.length" class="sd-rss-item-tags">
+                        <span v-for="tag in item.tags.slice(0, 5)" :key="tag" class="sd-rss-tag">{{ tag }}</span>
                       </div>
                     </div>
                   </div>
 
-                  <div class="zen-rss-item-foot">
-                    <div class="zen-rss-item-status">
-                      <span class="zen-status" :class="rssItemStatusLabel(item).tone">{{ rssItemStatusLabel(item).text }}</span>
-                      <span v-if="rssReasonLabel(item)" class="zen-rss-reason">{{ rssReasonLabel(item) }}</span>
+                  <div class="sd-rss-item-right">
+                    <div class="sd-task-badges">
+                      <span class="sd-pill" :class="rssItemStatusLabel(item).tone">{{ rssItemStatusLabel(item).text }}</span>
+                      <span v-if="rssReasonLabel(item)" class="sd-pill neutral">{{ rssReasonLabel(item) }}</span>
                     </div>
-
-                    <div class="zen-rss-item-actions">
-                      <button
-                        type="button"
-                        class="button secondary"
-                        :disabled="rssActionBusy || connection !== 'online'"
-                        @click="actRssItems([item.guid], 'download')"
-                      >
-                        <AppIcon name="arrow" :size="14" />
-                        <span>{{ item.status === 'downloaded' ? '再次下载' : '下载' }}</span>
+                    <div class="sd-task-actions">
+                      <button type="button" class="btn btn-sm" :class="item.status === 'new' ? 'btn-primary' : 'btn-secondary'" :disabled="rssActionBusy || connection !== 'online'" @click="actRssItems([item.guid], 'download')">
+                        <AppIcon name="arrow" :size="13" /><span>{{ item.status === 'downloaded' ? '再次下载' : '下载' }}</span>
                       </button>
-                      <button
-                        v-if="item.status === 'new' || item.status === 'filtered' || item.status === 'duplicate-episode' || item.status === 'seed-skipped'"
-                        type="button"
-                        class="button secondary"
-                        :disabled="rssActionBusy || connection !== 'online'"
-                        @click="actRssItems([item.guid], 'ignore')"
-                      >
-                        <AppIcon name="eyeOff" :size="14" />
+                      <button v-if="item.status === 'new' || item.status === 'filtered' || item.status === 'duplicate-episode' || item.status === 'seed-skipped'" type="button" class="btn btn-sm btn-secondary" :disabled="rssActionBusy || connection !== 'online'" @click="actRssItems([item.guid], 'ignore')">
                         <span>忽略</span>
                       </button>
-                      <button
-                        v-else-if="item.status === 'ignored'"
-                        type="button"
-                        class="button secondary"
-                        :disabled="rssActionBusy || connection !== 'online'"
-                        @click="actRssItems([item.guid], 'mark-new')"
-                      >
+                      <button v-else-if="item.status === 'ignored'" type="button" class="btn btn-sm btn-secondary" :disabled="rssActionBusy || connection !== 'online'" @click="actRssItems([item.guid], 'mark-new')">
                         <span>标为新条目</span>
                       </button>
                     </div>
@@ -2452,95 +2515,137 @@ onBeforeUnmount(() => {
                 </article>
               </div>
 
-              <div v-if="rssItemsPage" class="zen-rss-pagination">
+              <div v-if="rssItemsPage" class="sd-rss-pagination">
                 <span>第 {{ rssItemsPage.page }} / {{ rssTotalPages }} 页 · 筛选 {{ rssItemsPage.total }} 条 / 共 {{ rssItemsPage.counts.all }} 条</span>
-                <div class="zen-rss-pagecontrols">
+                <div class="sd-rss-pagecontrols">
                   <select v-model.number="rssPageSize" aria-label="每页显示条数" @change="onRssPageSizeChange">
                     <option :value="50">50 条/页</option>
                     <option :value="100">100 条/页</option>
                     <option :value="200">200 条/页</option>
                   </select>
-                  <button type="button" class="button secondary" :disabled="rssItemsPage.page <= 1 || rssItemsLoading" @click="changeRssPage(rssItemsPage.page - 1)">上一页</button>
-                  <button type="button" class="button secondary" :disabled="rssItemsPage.page >= rssTotalPages || rssItemsLoading" @click="changeRssPage(rssItemsPage.page + 1)">下一页</button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="rssItemsPage.page <= 1 || rssItemsLoading" @click="changeRssPage(rssItemsPage.page - 1)">上一页</button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="rssItemsPage.page >= rssTotalPages || rssItemsLoading" @click="changeRssPage(rssItemsPage.page + 1)">下一页</button>
                 </div>
               </div>
             </section>
           </div>
-        </div>
-      </template>
+        </template>
 
-      <template v-else-if="view === 'scrape'">
-        <h1 class="zc-sr-only">媒体刮削</h1>
+        <!-- ==================== SCRAPE VIEW ==================== -->
+        <template v-else-if="view === 'scrape'">
+          <div class="sd-topbar">
+            <div class="sd-page-title">
+              <h1>媒体刮削</h1>
+              <p>多目录扫描、多源优先级检索、Emby NFO 与 2:3 竖版海报自动裁切</p>
+            </div>
+            <div class="sd-topbar-actions">
+              <span v-if="scrapeConfigSavedAt" class="sd-pill green">配置已自动保存</span>
+            </div>
+          </div>
 
-        <div class="zen-settings-stack zen-scrape-view">
-          <div class="zen-settings-grid">
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-orange"><AppIcon name="film" :size="18" /></span>
+          <!-- Live Background Scrape Job Card -->
+          <section v-if="scrapeJob" class="sd-card" aria-label="后台刮削状态">
+            <div class="sd-card-head">
+              <div class="sd-card-head-title">
+                <span class="sd-card-icon" :class="scrapeJob.status === 'running' ? 'blue' : scrapeJob.status === 'done' ? 'green' : 'amber'">
+                  <AppIcon :name="scrapeJob.status === 'running' ? 'activity' : scrapeJob.status === 'done' ? 'check' : 'alert'" :size="18" />
+                </span>
                 <div>
-                  <h2>本地扫描与元数据数据源</h2>
-                  <p>支持多目录扫描，并按优先级依次检索 RSS 全量索引与 WordPress 站点</p>
+                  <h2 v-if="scrapeJob.status === 'running'">后台刮削运行中：已完成 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）</h2>
+                  <h2 v-else-if="scrapeJob.status === 'done'">后台刮削完成：成功 {{ scrapeJob.succeeded }} / {{ scrapeJob.total }}<template v-if="scrapeJob.failed">（失败 {{ scrapeJob.failed }}）</template></h2>
+                  <h2 v-else-if="scrapeJob.status === 'stopped'">后台刮削已暂停：已完成 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）</h2>
+                  <h2 v-else>后台刮削异常：已处理 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）</h2>
+                  <p v-if="scrapeJob.status === 'running'">正在处理：{{ scrapeJob.currentFile || '准备中…' }} · {{ scrapeJob.concurrency }} 并发<template v-if="scrapeSpeedText"> · {{ scrapeSpeedText }}</template> · 关闭浏览器将继续运行</p>
+                  <p v-else-if="scrapeJob.status === 'done'">在 Emby 媒体库中执行「刷新元数据 / 扫描媒体库文件」即可识别生成的 .nfo 与海报</p>
+                  <p v-else-if="scrapeJob.status === 'stopped'">剩余 {{ scrapeJob.remaining }} 个视频可直接点「继续剩余」接续刮削，无需重新扫描</p>
+                  <p v-else>{{ scrapeJob.error || '刮削任务中断，可直接点「继续剩余」或查看服务端日志' }}</p>
+                </div>
+              </div>
+              <div class="sd-toolbar-right">
+                <button v-if="scrapeJob.status === 'running'" type="button" class="btn btn-sm btn-soft-danger" :disabled="scrapeStopBusy || connection !== 'online'" @click="stopScrape">
+                  <span v-if="scrapeStopBusy" class="spinner mini" />
+                  <span>{{ scrapeStopBusy ? '正在暂停…' : '暂停刮削' }}</span>
+                </button>
+                <template v-else>
+                  <button v-if="scrapeJob.canResume" type="button" class="btn btn-sm btn-primary" :disabled="scrapeResumeBusy || scrapeScanBusy || connection !== 'online'" @click="resumeScrape(false)">
+                    <span v-if="scrapeResumeBusy" class="spinner mini" />
+                    <AppIcon v-else name="resume" :size="13" />
+                    <span>继续剩余 ({{ scrapeJob.remaining }})</span>
+                  </button>
+                  <button v-if="scrapeJob.canRetryFailed" type="button" class="btn btn-sm btn-secondary" :disabled="scrapeResumeBusy || scrapeScanBusy || connection !== 'online'" @click="resumeScrape(true)">
+                    <AppIcon name="retry" :size="13" /><span>重试失败 ({{ scrapeJob.failed }})</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="scrapeResumeBusy || connection !== 'online'" @click="clearScrapeJob">清空记录</button>
+                </template>
+              </div>
+            </div>
+
+            <div v-if="scrapeJob.total > 0" class="sd-progress-row">
+              <div class="sd-progress-track" role="progressbar" :aria-valuenow="scrapeJob.done" aria-valuemin="0" :aria-valuemax="scrapeJob.total">
+                <div class="sd-progress-fill" :class="{ done: scrapeJob.status === 'done', error: scrapeJob.status === 'error' }" :style="{ width: `${scrapePercent}%` }" />
+              </div>
+              <span class="sd-progress-pct">{{ scrapePercent }}%</span>
+            </div>
+
+            <div v-if="scrapeTimingSummary" class="sd-scrape-diag">
+              <div class="sd-scrape-diag-info">
+                <span>平均耗时：总 {{ scrapeTimingSummary.avgTotal }}ms（详情 {{ scrapeTimingSummary.avgDetail }}ms · 文件 {{ scrapeTimingSummary.avgTransfer }}ms · 封面 {{ scrapeTimingSummary.avgArt }}ms · 裁图 {{ scrapeTimingSummary.avgCrop }}ms）</span>
+                <span :class="{ 'sd-scrape-diag-warn': scrapeTimingSummary.warn }">{{ scrapeTimingSummary.hint }}</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-secondary" @click="copyScrapeLogs">
+                <AppIcon name="copy" :size="13" /><span>复制诊断日志</span>
+              </button>
+            </div>
+
+            <p v-if="scrapeJob.totalResults > visibleScrapeOutcomes.length" class="field-help">
+              共 {{ scrapeJob.totalResults }} 条记录，当前展示最近失败项及最近成功项（最多 {{ visibleScrapeOutcomes.length }} 条）。
+            </p>
+            <ul v-if="visibleScrapeOutcomes.length" class="sd-scrape-outcome">
+              <li v-for="item in visibleScrapeOutcomes" :key="item.filePath" :class="item.status">
+                <strong>{{ item.title || host(item.filePath) }}</strong>
+                <span v-if="item.status === 'success'">{{ item.nfoPath }}<template v-if="item.posterPath"> · 含海报</template></span>
+                <span v-else>{{ item.message }}</span>
+                <span v-if="item.timing" class="field-note">{{ formatTimingLine(item) }}</span>
+              </li>
+            </ul>
+          </section>
+
+          <!-- Two-Column Scrape Configuration -->
+          <div class="sd-two-col">
+            <section class="sd-card">
+              <div class="sd-card-head">
+                <div class="sd-card-head-title">
+                  <span class="sd-card-icon amber"><AppIcon name="film" :size="18" /></span>
+                  <div>
+                    <h2>本地扫描与元数据数据源</h2>
+                    <p>支持多目录扫描，并按优先级依次检索 RSS 全量索引与 WordPress 站点</p>
+                  </div>
                 </div>
               </div>
 
-              <div class="zen-label-row">
+              <div class="sd-label-row">
                 <label for="scrape-scan-dir-0">扫描目录（支持多个）</label>
-                <div class="zen-label-actions">
-                  <span v-if="scrapeConfigSavedAt" class="zen-saved-hint">已自动保存</span>
-                  <button
-                    type="button"
-                    class="button secondary zen-btn-xs"
-                    :disabled="scrapeScanDirs.length >= 20 || scrapeScanBusy || scrapeRunBusy"
-                    @click="addScrapeScanDir"
-                  >
-                    + 添加目录
+                <button type="button" class="btn btn-sm btn-secondary" :disabled="scrapeScanDirs.length >= 20 || scrapeScanBusy || scrapeRunBusy" @click="addScrapeScanDir">+ 添加目录</button>
+              </div>
+              <div class="sd-dir-list">
+                <div v-for="(_dir, idx) in scrapeScanDirs" :key="idx" class="sd-dir-row">
+                  <input :id="`scrape-scan-dir-${idx}`" v-model="scrapeScanDirs[idx]" placeholder="/media/downloads" :aria-label="`扫描目录 ${idx + 1}`" />
+                  <button v-if="scrapeScanDirs.length > 1" type="button" class="icon-btn" :disabled="scrapeScanBusy || scrapeRunBusy" aria-label="删除该扫描目录" @click="removeScrapeScanDir(idx)">
+                    <AppIcon name="close" :size="15" />
                   </button>
                 </div>
               </div>
-              <div class="zen-dir-list">
-                <div v-for="(_dir, idx) in scrapeScanDirs" :key="idx" class="zen-dir-row">
-                  <input
-                    :id="`scrape-scan-dir-${idx}`"
-                    v-model="scrapeScanDirs[idx]"
-                    placeholder="/media/tg"
-                    :aria-label="`扫描目录 ${idx + 1}`"
-                  />
-                  <button
-                    v-if="scrapeScanDirs.length > 1"
-                    type="button"
-                    class="icon-button"
-                    :disabled="scrapeScanBusy || scrapeRunBusy"
-                    aria-label="删除该扫描目录"
-                    @click="removeScrapeScanDir(idx)"
-                  >
-                    <AppIcon name="close" :size="16" />
-                  </button>
-                </div>
-              </div>
-              <p class="field-help">支持添加多个容器内挂载目录（自动去重）；所有目录与数据源配置修改后自动保存至服务端。</p>
+              <p class="field-help">支持添加多个容器内挂载目录（自动去重）；配置修改后自动保存至服务端。</p>
 
-              <div class="zen-label-row">
+              <div class="sd-label-row">
                 <label for="scrape-source-url-0">元数据数据源（按优先级从上到下搜索）</label>
-                <div class="zen-label-actions">
-                  <button
-                    type="button"
-                    class="button secondary zen-btn-xs"
-                    :disabled="scrapeSources.length >= 20 || scrapeScanBusy || scrapeRunBusy"
-                    @click="addScrapeSource('rss')"
-                  >
-                    + RSS 源
-                  </button>
-                  <button
-                    type="button"
-                    class="button secondary zen-btn-xs"
-                    :disabled="scrapeSources.length >= 20 || scrapeScanBusy || scrapeRunBusy"
-                    @click="addScrapeSource('wordpress')"
-                  >
-                    + WordPress 源
-                  </button>
+                <div class="sd-label-actions">
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="scrapeSources.length >= 20 || scrapeScanBusy || scrapeRunBusy" @click="addScrapeSource('rss')">+ RSS 源</button>
+                  <button type="button" class="btn btn-sm btn-secondary" :disabled="scrapeSources.length >= 20 || scrapeScanBusy || scrapeRunBusy" @click="addScrapeSource('wordpress')">+ WP 源</button>
                 </div>
               </div>
-              <div v-if="rssSources.some(item => item.mode === 'rss')" class="zen-source-import-row">
+
+              <div v-if="rssSources.some(item => item.mode === 'rss')" class="sd-source-import">
                 <select v-model="scrapeImportFeedId" aria-label="从已有订阅源导入" @change="importRssSourceToScrape">
                   <option value="">从已有 RSS 订阅源快速添加到列表…</option>
                   <option v-for="feed in rssSources.filter(item => item.mode === 'rss')" :key="feed.id" :value="feed.id">
@@ -2548,118 +2653,76 @@ onBeforeUnmount(() => {
                   </option>
                 </select>
               </div>
-              <div class="zen-source-list">
-                <div
-                  v-for="(src, idx) in scrapeSources"
-                  :key="src.id"
-                  class="zen-source-item"
-                  :class="{ 'is-disabled': !src.enabled }"
-                >
-                  <div class="zen-source-top">
-                    <span class="zen-source-rank">#{{ idx + 1 }}</span>
-                    <label class="zen-source-toggle">
+
+              <div class="sd-source-list">
+                <div v-for="(src, idx) in scrapeSources" :key="src.id" class="sd-source-item" :class="{ 'is-disabled': !src.enabled }">
+                  <div class="sd-source-top">
+                    <span class="sd-source-rank">#{{ idx + 1 }}</span>
+                    <label class="sd-source-toggle">
                       <input v-model="src.enabled" type="checkbox" :aria-label="`启用数据源 ${idx + 1}`" />
                       <span>{{ src.enabled ? '启用' : '停用' }}</span>
                     </label>
-                    <select v-model="src.type" class="zen-source-type" :aria-label="`数据源 ${idx + 1} 类型`">
+                    <select v-model="src.type" class="sd-source-type" :aria-label="`数据源 ${idx + 1} 类型`">
                       <option value="rss">RSS 全量索引</option>
                       <option value="wordpress">WordPress 搜索</option>
                     </select>
-                    <input
-                      v-model="src.name"
-                      class="zen-source-name"
-                      placeholder="数据源名称"
-                      :aria-label="`数据源 ${idx + 1} 名称`"
-                    />
-                    <div class="zen-source-controls">
-                      <button
-                        type="button"
-                        class="icon-button"
-                        :disabled="idx === 0 || scrapeScanBusy || scrapeRunBusy"
-                        aria-label="上移优先级"
-                        title="上移优先级"
-                        @click="moveScrapeSource(idx, -1)"
-                      >
-                        <AppIcon name="arrowUp" :size="15" />
+                    <input v-model="src.name" class="sd-source-name" placeholder="数据源名称" :aria-label="`数据源 ${idx + 1} 名称`" />
+                    <div class="sd-source-controls">
+                      <button type="button" class="icon-btn" :disabled="idx === 0 || scrapeScanBusy || scrapeRunBusy" aria-label="上移优先级" title="上移优先级" @click="moveScrapeSource(idx, -1)">
+                        <AppIcon name="arrowUp" :size="14" />
                       </button>
-                      <button
-                        type="button"
-                        class="icon-button"
-                        :disabled="idx === scrapeSources.length - 1 || scrapeScanBusy || scrapeRunBusy"
-                        aria-label="下移优先级"
-                        title="下移优先级"
-                        @click="moveScrapeSource(idx, 1)"
-                      >
-                        <AppIcon name="arrowDown" :size="15" />
+                      <button type="button" class="icon-btn" :disabled="idx === scrapeSources.length - 1 || scrapeScanBusy || scrapeRunBusy" aria-label="下移优先级" title="下移优先级" @click="moveScrapeSource(idx, 1)">
+                        <AppIcon name="arrowDown" :size="14" />
                       </button>
-                      <button
-                        v-if="scrapeSources.length > 1"
-                        type="button"
-                        class="icon-button"
-                        :disabled="scrapeScanBusy || scrapeRunBusy"
-                        aria-label="删除该数据源"
-                        title="删除"
-                        @click="removeScrapeSource(idx)"
-                      >
-                        <AppIcon name="close" :size="15" />
+                      <button v-if="scrapeSources.length > 1" type="button" class="icon-btn danger" :disabled="scrapeScanBusy || scrapeRunBusy" aria-label="删除该数据源" title="删除" @click="removeScrapeSource(idx)">
+                        <AppIcon name="close" :size="14" />
                       </button>
                     </div>
                   </div>
-                  <div class="zen-source-fields">
-                    <input
-                      :id="`scrape-source-url-${idx}`"
-                      v-model="src.url"
-                      type="url"
-                      :placeholder="src.type === 'wordpress' ? 'https://example.com（填写站点域名即可）' : 'https://example.com/rss.xml'"
-                      :aria-label="`数据源 ${idx + 1} 地址`"
-                    />
-                    <input
-                      v-model="src.referer"
-                      type="url"
-                      placeholder="Referer（可选，留空自动）"
-                      :aria-label="`数据源 ${idx + 1} Referer`"
-                    />
+                  <div class="sd-source-fields">
+                    <input :id="`scrape-source-url-${idx}`" v-model="src.url" type="url" :placeholder="src.type === 'wordpress' ? 'https://example.com（站点域名）' : 'https://example.com/rss.xml'" :aria-label="`数据源 ${idx + 1} 地址`" />
+                    <input v-model="src.referer" type="url" placeholder="Referer（可选，留空自动）" :aria-label="`数据源 ${idx + 1} Referer`" />
                   </div>
                 </div>
               </div>
-              <p class="field-help">优先使用排名靠前的源；高置信命中后自动跳过后续 WordPress 站点检索，避免无效请求。点击 ↑ / ↓ 可调整顺序。</p>
 
-              <label for="scrape-min-score">高置信阈值 (0–100)</label>
+              <label class="field-label" for="scrape-min-score">高置信阈值 (0–100)</label>
               <input id="scrape-min-score" v-model.number="scrapeMinScore" type="number" min="0" max="100" />
 
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="scrapeRecursive" type="checkbox" />
                 <span>递归扫描子目录<small>自动跳过 @eaDir、#recycle 与隐藏临时文件。</small></span>
               </label>
-
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="scrapeSkipExistingNfo" type="checkbox" />
                 <span>跳过已有 .nfo 的视频<small>避免重复刮削已整理完的媒体；重刮可取消勾选。</small></span>
               </label>
             </section>
 
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-purple"><AppIcon name="folder" :size="18" /></span>
-                <div>
-                  <h2>Emby 刮削与整理策略</h2>
-                  <p>生成标准 Emby / Jellyfin NFO，支持保留原横图与 FFmpeg 2:3 竖版海报裁切</p>
+            <section class="sd-card">
+              <div class="sd-card-head">
+                <div class="sd-card-head-title">
+                  <span class="sd-card-icon purple"><AppIcon name="folder" :size="18" /></span>
+                  <div>
+                    <h2>Emby 刮削与整理策略</h2>
+                    <p>生成标准 Emby / Jellyfin NFO，支持保留原横图与 FFmpeg 2:3 竖版海报裁切</p>
+                  </div>
                 </div>
               </div>
 
-              <label for="scrape-mode">整理方式</label>
+              <label class="field-label" for="scrape-mode">整理方式</label>
               <select id="scrape-mode" v-model="scrapeMode">
                 <option value="in-place">原地刮削（同名 .nfo + 封面）</option>
                 <option value="organize">按目录归档（独立影片目录）</option>
               </select>
 
               <template v-if="scrapeMode === 'organize'">
-                <label for="scrape-output-dir">归档输出目录</label>
+                <label class="field-label" for="scrape-output-dir">归档输出目录</label>
                 <input id="scrape-output-dir" v-model="scrapeOutputDir" placeholder="/app/downloads/emby" />
 
-                <div class="form-grid">
+                <div class="form-grid" style="margin-top: 12px">
                   <div>
-                    <label for="scrape-transfer">文件处理方式</label>
+                    <label class="field-label" style="margin-top: 0" for="scrape-transfer">文件处理方式</label>
                     <select id="scrape-transfer" v-model="scrapeTransferMode">
                       <option value="move">移动文件（推荐）</option>
                       <option value="hardlink">硬链接（同分区零拷贝）</option>
@@ -2667,7 +2730,7 @@ onBeforeUnmount(() => {
                     </select>
                   </div>
                   <div>
-                    <label for="scrape-folder">目录层级结构</label>
+                    <label class="field-label" style="margin-top: 0" for="scrape-folder">目录层级结构</label>
                     <select id="scrape-folder" v-model="scrapeFolderTemplate">
                       <option value="actor-title">演员 / 日期+片名 / 视频</option>
                       <option value="title">日期+片名 / 视频</option>
@@ -2676,9 +2739,9 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
-              <div class="form-grid">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="scrape-crop">封面海报裁切（2:3 竖版 poster）</label>
+                  <label class="field-label" style="margin-top: 0" for="scrape-crop">封面海报裁切（2:3 竖版）</label>
                   <select id="scrape-crop" v-model="scrapePosterCrop">
                     <option value="center">2:3 居中裁切海报（保留原横图）</option>
                     <option value="right">2:3 靠右裁切海报（保留原横图）</option>
@@ -2686,7 +2749,7 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
                 <div>
-                  <label for="scrape-concurrency">刮削并发数</label>
+                  <label class="field-label" style="margin-top: 0" for="scrape-concurrency">刮削并发数</label>
                   <select id="scrape-concurrency" v-model.number="scrapeConcurrency">
                     <option :value="1">1 并发（低负载）</option>
                     <option :value="3">3 并发（默认）</option>
@@ -2696,197 +2759,93 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
               </div>
-              <p class="field-help">原横图自动保存为 fanart/thumb，竖版 poster 由 FFmpeg 按 2:3 裁切；网络允许时提高并发可显著加速。</p>
+              <p class="field-help">原横图自动保存为 fanart/thumb，竖版 poster 由 FFmpeg 按 2:3 裁切。</p>
 
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="scrapeDownloadImages" type="checkbox" />
-                <span>下载封面图并生成 poster / fanart / thumb<small>自动携带上游 Referer 拉取封面图，并按上面策略处理海报。</small></span>
+                <span>下载封面图并生成 poster / fanart / thumb<small>自动携带上游 Referer 拉取封面图。</small></span>
               </label>
-
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="scrapeOverwriteNfo" type="checkbox" />
-                <span>覆盖已存在的 .nfo 与封面图<small>默认仅在不存在时写入；如需刷新元数据与封面请勾选。</small></span>
+                <span>覆盖已存在的 .nfo 与封面图<small>默认仅在不存在时写入；如需刷新元数据请勾选。</small></span>
               </label>
 
-              <div class="zen-scrape-actions">
-                <button type="button" class="button primary" :disabled="scrapeScanBusy || scrapeRunBusy || connection !== 'online'" @click="scanScrape(false)">
+              <div class="sd-scrape-actions">
+                <button type="button" class="btn btn-primary" :disabled="scrapeScanBusy || scrapeRunBusy || connection !== 'online'" @click="scanScrape(false)">
                   <span v-if="scrapeScanBusy" class="spinner" />
-                  <AppIcon v-else name="search" :size="16" />
+                  <AppIcon v-else name="search" :size="15" />
                   <span>{{ scrapeScanBusy ? '扫描匹配中…' : '扫描并预览匹配' }}</span>
                 </button>
-                <button type="button" class="button secondary" :disabled="scrapeScanBusy || scrapeRunBusy || connection !== 'online'" @click="scanScrape(true)">
-                  <AppIcon name="retry" :size="15" />
-                  <span>刷新源缓存后匹配</span>
+                <button type="button" class="btn btn-secondary" :disabled="scrapeScanBusy || scrapeRunBusy || connection !== 'online'" @click="scanScrape(true)">
+                  <AppIcon name="retry" :size="14" /><span>刷新源缓存后匹配</span>
                 </button>
               </div>
               <p v-if="scrapeError" class="form-error" role="alert">{{ scrapeError }}</p>
             </section>
           </div>
 
-          <section v-if="scrapeJob" class="zen-panel zen-settings-card" aria-label="后台刮削状态">
-            <div class="zen-card-head zen-card-head-split">
-              <div class="zen-card-head-title">
-                <span
-                  class="zen-icon zen-section-icon"
-                  :class="scrapeJob.status === 'running' ? 'zen-icon-blue' : scrapeJob.status === 'done' ? 'zen-icon-green' : 'zen-icon-orange'"
-                >
-                  <AppIcon :name="scrapeJob.status === 'running' ? 'activity' : scrapeJob.status === 'done' ? 'check' : 'alert'" :size="18" />
-                </span>
-                <div>
-                  <h2 v-if="scrapeJob.status === 'running'">
-                    后台刮削运行中：已完成 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）
-                  </h2>
-                  <h2 v-else-if="scrapeJob.status === 'done'">
-                    后台刮削完成：成功 {{ scrapeJob.succeeded }} / {{ scrapeJob.total }}<template v-if="scrapeJob.failed">（失败 {{ scrapeJob.failed }}）</template>
-                  </h2>
-                  <h2 v-else-if="scrapeJob.status === 'stopped'">
-                    后台刮削已暂停：已完成 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）
-                  </h2>
-                  <h2 v-else>
-                    后台刮削异常：已处理 {{ scrapeJob.done }} / {{ scrapeJob.total }}（成功 {{ scrapeJob.succeeded }}，失败 {{ scrapeJob.failed }}）
-                  </h2>
-                  <p v-if="scrapeJob.status === 'running'">
-                    正在处理：{{ scrapeJob.currentFile || '准备中…' }} · {{ scrapeJob.concurrency }} 并发<template v-if="scrapeSpeedText"> · {{ scrapeSpeedText }}</template> · 关闭浏览器将继续在服务端运行
-                  </p>
-                  <p v-else-if="scrapeJob.status === 'done'">在 Emby 媒体库中执行「刷新元数据 / 扫描媒体库文件」即可识别生成的 .nfo 与海报</p>
-                  <p v-else-if="scrapeJob.status === 'stopped'">剩余 {{ scrapeJob.remaining }} 个视频可直接点「继续剩余」接续刮削，无需重新扫描（容器重启也会保留进度）</p>
-                  <p v-else>{{ scrapeJob.error || '刮削任务中断，可直接点「继续剩余」或查看服务端日志定位原因' }}</p>
-                </div>
-              </div>
-              <div class="zen-scrape-job-actions">
-                <button
-                  v-if="scrapeJob.status === 'running'"
-                  type="button"
-                  class="button danger"
-                  :disabled="scrapeStopBusy || connection !== 'online'"
-                  @click="stopScrape"
-                >
-                  <span v-if="scrapeStopBusy" class="spinner" />
-                  <span>{{ scrapeStopBusy ? '正在暂停…' : '暂停刮削' }}</span>
-                </button>
-                <template v-else>
-                  <button
-                    v-if="scrapeJob.canResume"
-                    type="button"
-                    class="button primary"
-                    :disabled="scrapeResumeBusy || scrapeScanBusy || connection !== 'online'"
-                    @click="resumeScrape(false)"
-                  >
-                    <span v-if="scrapeResumeBusy" class="spinner" />
-                    <AppIcon v-else name="resume" :size="15" />
-                    <span>继续剩余 ({{ scrapeJob.remaining }})</span>
-                  </button>
-                  <button
-                    v-if="scrapeJob.canRetryFailed"
-                    type="button"
-                    class="button secondary"
-                    :disabled="scrapeResumeBusy || scrapeScanBusy || connection !== 'online'"
-                    @click="resumeScrape(true)"
-                  >
-                    <AppIcon name="retry" :size="15" />
-                    <span>重试失败 ({{ scrapeJob.failed }})</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="button secondary"
-                    :disabled="scrapeResumeBusy || connection !== 'online'"
-                    @click="clearScrapeJob"
-                  >
-                    清空记录
-                  </button>
-                </template>
-              </div>
-            </div>
-            <div v-if="scrapeJob.total > 0" class="zen-scrape-progress" role="progressbar" :aria-valuenow="scrapeJob.done" aria-valuemin="0" :aria-valuemax="scrapeJob.total">
-              <div class="zen-scrape-progress-bar" :style="{ width: `${scrapePercent}%` }" />
-            </div>
-            <div v-if="scrapeTimingSummary" class="zen-scrape-diag">
-              <div class="zen-scrape-diag-info">
-                <span>平均耗时：总 {{ scrapeTimingSummary.avgTotal }}ms（详情 {{ scrapeTimingSummary.avgDetail }}ms · 文件 {{ scrapeTimingSummary.avgTransfer }}ms · 封面 {{ scrapeTimingSummary.avgArt }}ms · 裁图 {{ scrapeTimingSummary.avgCrop }}ms）</span>
-                <span :class="{ 'zen-scrape-diag-warn': scrapeTimingSummary.warn }">{{ scrapeTimingSummary.hint }}</span>
-              </div>
-              <button type="button" class="button secondary" @click="copyScrapeLogs">复制诊断日志</button>
-            </div>
-            <p v-if="scrapeJob.totalResults > visibleScrapeOutcomes.length" class="zen-scrape-outcome-note">
-              共 {{ scrapeJob.totalResults }} 条记录，为保持页面流畅，当前展示最近失败项及最近成功项（最多 {{ visibleScrapeOutcomes.length }} 条）。
-            </p>
-            <ul v-if="visibleScrapeOutcomes.length" class="zen-scrape-outcome">
-              <li v-for="item in visibleScrapeOutcomes" :key="item.filePath" :class="item.status">
-                <strong>{{ item.title || host(item.filePath) }}</strong>
-                <span v-if="item.status === 'success'" class="outcome-path">{{ item.nfoPath }}<template v-if="item.posterPath"> · 含海报</template></span>
-                <span v-else class="outcome-err">{{ item.message }}</span>
-                <span v-if="item.timing" class="outcome-timing">{{ formatTimingLine(item) }}</span>
-              </li>
-            </ul>
-          </section>
-
-          <section v-if="scrapeScanResult" class="zen-panel">
-            <div class="zen-panel-head">
-              <div class="zen-panel-title">
-                <span class="zen-icon zen-section-icon zen-icon-blue"><AppIcon name="layers" :size="18" /></span>
-                <div>
-                  <h2>匹配预览 · {{ scrapeScanResult.feedTitle }}</h2>
-                  <p><template v-if="scrapeScanResult.scanDirs && scrapeScanResult.scanDirs.length > 1">已扫描 {{ scrapeScanResult.scanDirs.length }} 个目录 · </template><template v-if="scrapeScanResult.catalogCount > 0">索引 {{ scrapeScanResult.catalogCount }} 条 · </template>本地发现 {{ scrapeScanResult.scannedFiles }} 个视频 · 高置信匹配 {{ scrapeScanResult.matchedCount }} 个</p>
-                </div>
+          <!-- Scrape Match Preview Panel -->
+          <section v-if="scrapeScanResult" class="sd-panel">
+            <div class="sd-panel-head">
+              <div>
+                <h2 style="margin: 0; font-size: 16px; font-weight: 600">匹配预览 · {{ scrapeScanResult.feedTitle }}</h2>
+                <p class="field-help" style="margin-top: 2px">
+                  <template v-if="scrapeScanResult.scanDirs && scrapeScanResult.scanDirs.length > 1">已扫描 {{ scrapeScanResult.scanDirs.length }} 个目录 · </template>
+                  <template v-if="scrapeScanResult.catalogCount > 0">索引 {{ scrapeScanResult.catalogCount }} 条 · </template>
+                  本地发现 {{ scrapeScanResult.scannedFiles }} 个视频 · 高置信匹配 {{ scrapeScanResult.matchedCount }} 个
+                </p>
               </div>
 
-              <div class="zen-panel-controls">
-                <div class="zen-segmented" role="tablist" aria-label="刮削筛选">
-                  <button type="button" :class="{ 'is-active': scrapeFilter === 'all' }" @click="scrapeFilter = 'all'">全部 <span>{{ scrapeScanResult.items.length }}</span></button>
-                  <button type="button" :class="{ 'is-active': scrapeFilter === 'matched' }" @click="scrapeFilter = 'matched'">高置信 <span>{{ scrapeScanResult.items.filter(i => i.status === 'matched').length }}</span></button>
-                  <button type="button" :class="{ 'is-active': scrapeFilter === 'low' }" @click="scrapeFilter = 'low'">待确认 <span>{{ scrapeScanResult.items.filter(i => i.status === 'low-confidence').length }}</span></button>
-                  <button type="button" :class="{ 'is-active': scrapeFilter === 'unmatched' }" @click="scrapeFilter = 'unmatched'">其他 <span>{{ scrapeScanResult.items.filter(i => i.status === 'unmatched' || i.status === 'skipped-nfo').length }}</span></button>
-                </div>
+              <div class="sd-segmented" role="tablist" aria-label="刮削筛选">
+                <button type="button" :class="{ 'is-active': scrapeFilter === 'all' }" @click="scrapeFilter = 'all'">全部 <span class="seg-count">{{ scrapeScanResult.items.length }}</span></button>
+                <button type="button" :class="{ 'is-active': scrapeFilter === 'matched' }" @click="scrapeFilter = 'matched'">高置信 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'matched').length }}</span></button>
+                <button type="button" :class="{ 'is-active': scrapeFilter === 'low' }" @click="scrapeFilter = 'low'">待确认 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'low-confidence').length }}</span></button>
+                <button type="button" :class="{ 'is-active': scrapeFilter === 'unmatched' }" @click="scrapeFilter = 'unmatched'">其他 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'unmatched' || i.status === 'skipped-nfo').length }}</span></button>
               </div>
             </div>
 
-            <div v-if="scrapeScanResult.sourceSummaries?.length" class="zen-source-summary-row">
-              <span
-                v-for="(sum, sIdx) in scrapeScanResult.sourceSummaries"
-                :key="`${sum.id}-${sIdx}`"
-                class="zen-source-chip"
-                :class="{ 'is-error': Boolean(sum.error) }"
-              >
-                <strong>#{{ sIdx + 1 }} {{ sum.name }}</strong>
-                <template v-if="sum.error">请求失败：{{ sum.error }}</template>
-                <template v-else-if="sum.type === 'rss'">索引 {{ sum.catalogCount }} 条 · 命中 {{ sum.matchedCount }}</template>
-                <template v-else>兜底检索 {{ sum.queriedCount }} 个 · 命中 {{ sum.matchedCount }}</template>
+            <div v-if="scrapeScanResult.sourceSummaries?.length" class="sd-source-summary-row">
+              <span v-for="(sum, sIdx) in scrapeScanResult.sourceSummaries" :key="`${sum.id}-${sIdx}`" class="sd-pill" :class="sum.error ? 'red' : 'neutral'">
+                #{{ sIdx + 1 }} {{ sum.name }} ·
+                <template v-if="sum.error">失败：{{ sum.error }}</template>
+                <template v-else-if="sum.type === 'rss'">索引 {{ sum.catalogCount }} · 命中 {{ sum.matchedCount }}</template>
+                <template v-else>检索 {{ sum.queriedCount }} · 命中 {{ sum.matchedCount }}</template>
               </span>
             </div>
 
-            <fieldset class="zen-toolbar" :class="{ 'has-selection': scrapeSelected.size }">
+            <fieldset class="sd-panel-toolbar" :class="{ 'has-selection': scrapeSelected.size }">
               <legend class="sr-only">批量刮削操作</legend>
-              <label class="task-checkbox select-all">
+              <label class="task-checkbox">
                 <input type="checkbox" :checked="allScrapeSelected" :disabled="!selectableScrapeItems.length || scrapeRunBusy" aria-label="全选当前筛选结果" @change="toggleAllScrape" />
                 <span>{{ scrapeSelected.size ? `已选 ${scrapeSelected.size} 项` : '全选可刮削项' }}</span>
               </label>
 
-              <div class="batch-actions">
-                <button type="button" class="button primary" :disabled="!scrapeSelected.size || scrapeRunBusy || scrapeScanBusy || connection !== 'online'" @click="executeScrape">
-                  <span v-if="scrapeRunBusy" class="spinner" />
-                  <AppIcon v-else name="check" :size="15" />
-                  <span>{{ scrapeRunBusy ? (scrapeJob ? `后台刮削中 ${scrapeJob.done}/${scrapeJob.total}…` : '正在启动后台刮削…') : `开始刮削所选 (${scrapeSelected.size})` }}</span>
+              <div class="sd-toolbar-right">
+                <button type="button" class="btn btn-sm btn-primary" :disabled="!scrapeSelected.size || scrapeRunBusy || scrapeScanBusy || connection !== 'online'" @click="executeScrape">
+                  <span v-if="scrapeRunBusy" class="spinner mini" />
+                  <AppIcon v-else name="check" :size="13" />
+                  <span>{{ scrapeRunBusy ? (scrapeJob ? `后台刮削中 ${scrapeJob.done}/${scrapeJob.total}…` : '正在启动…') : `开始刮削所选 (${scrapeSelected.size})` }}</span>
                 </button>
-                <button v-if="scrapeJob?.status === 'running'" type="button" class="button secondary" :disabled="scrapeStopBusy" @click="stopScrape">
+                <button v-if="scrapeJob?.status === 'running'" type="button" class="btn btn-sm btn-secondary" :disabled="scrapeStopBusy" @click="stopScrape">
                   {{ scrapeStopBusy ? '正在暂停…' : '暂停' }}
                 </button>
               </div>
             </fieldset>
 
-            <div class="zen-scrape-list">
-              <div v-if="!visibleScrapeItems.length" class="zen-empty">
-                <span class="zen-icon zen-icon-orange zen-empty-icon"><AppIcon name="search" :size="24" /></span>
+            <div>
+              <div v-if="!visibleScrapeItems.length" class="sd-empty">
+                <span class="sd-empty-icon amber"><AppIcon name="search" :size="22" /></span>
                 <h3>当前筛选下没有视频</h3>
                 <p>可以切换筛选标签，或调整扫描目录与匹配分值阈值后再试。</p>
               </div>
 
-              <article v-for="item in visibleScrapeItems" v-else :key="item.filePath" class="zen-scrape-card" :class="{ 'row-selected': scrapeSelected.has(item.filePath) }">
-                <div class="zen-scrape-head">
+              <article v-for="item in visibleScrapeItems" v-else :key="item.filePath" class="sd-scrape-card" :class="{ 'row-selected': scrapeSelected.has(item.filePath) }">
+                <div class="sd-scrape-card-head">
                   <label class="task-checkbox">
                     <input type="checkbox" :checked="scrapeSelected.has(item.filePath)" :disabled="!scrapeChoice[item.filePath] || scrapeRunBusy" :aria-label="`选择 ${item.filename}`" @change="toggleScrapeItem(item.filePath)" />
                     <span class="sr-only">选择 {{ item.filename }}</span>
                   </label>
-                  <div class="zen-scrape-file">
+                  <div class="sd-scrape-file">
                     <strong>{{ item.filename }}</strong>
                     <span>
                       {{ item.relativePath }} · {{ bytes(item.size) }}
@@ -2894,104 +2853,110 @@ onBeforeUnmount(() => {
                       <template v-if="item.match?.sourceName && (scrapeScanResult?.sourceSummaries?.length || 0) > 1"> · 来源：{{ item.match.sourceName }}</template>
                     </span>
                   </div>
-                  <span
-                    class="zen-score-pill"
-                    :class="item.status === 'skipped-nfo' ? 'skipped' : item.status === 'matched' ? 'high' : item.status === 'low-confidence' ? 'mid' : 'none'"
-                  >
+                  <span class="sd-pill" :class="item.status === 'skipped-nfo' ? 'skipped' : item.status === 'matched' ? 'high' : item.status === 'low-confidence' ? 'mid' : 'none'">
                     {{ item.status === 'skipped-nfo' ? '已有 NFO 跳过' : item.match ? `匹配 ${item.match.score}%` : '未匹配' }}
                   </span>
                 </div>
 
-                <div class="zen-scrape-match-row">
+                <div class="sd-scrape-match-row">
                   <select v-model="scrapeChoice[item.filePath]" :aria-label="`为 ${item.filename} 选择匹配条目`" @change="onScrapeChoiceChange(item)">
                     <option value="">不刮削此文件</option>
                     <option v-for="cand in item.candidates" :key="`${cand.sourceId || ''}-${cand.guid}`" :value="cand.pageUrl">
                       [{{ cand.score }}%]{{ cand.sourceName && (scrapeScanResult?.sourceSummaries?.length || 0) > 1 ? ` [${cand.sourceName}]` : '' }} {{ cand.title }}
                     </option>
                   </select>
-                  <a v-if="scrapeChoice[item.filePath]" class="button secondary" :href="scrapeChoice[item.filePath]" target="_blank" rel="noopener noreferrer">来源页</a>
+                  <a v-if="scrapeChoice[item.filePath]" class="btn btn-sm btn-secondary" :href="scrapeChoice[item.filePath]" target="_blank" rel="noopener noreferrer">来源页</a>
                 </div>
               </article>
             </div>
           </section>
-        </div>
-      </template>
+        </template>
 
-      <template v-else>
-        <h1 class="zc-sr-only">系统设置</h1>
-
-        <div class="zen-settings-bar">
-          <div class="zen-segmented zen-settings-tabs" role="tablist" aria-label="设置分类" @keydown="navigateSettingsTabs">
-            <button id="settings-download-tab" type="button" role="tab" :tabindex="settingsTab === 'download' ? 0 : -1" :aria-selected="settingsTab === 'download'" :class="{ 'is-active': settingsTab === 'download' }" @click="settingsTab = 'download'">下载与合并</button>
-            <button id="settings-network-tab" type="button" role="tab" :tabindex="settingsTab === 'network' ? 0 : -1" :aria-selected="settingsTab === 'network'" :class="{ 'is-active': settingsTab === 'network' }" @click="settingsTab = 'network'">网络与脚本</button>
-            <button id="settings-appearance-tab" type="button" role="tab" :tabindex="settingsTab === 'appearance' ? 0 : -1" :aria-selected="settingsTab === 'appearance'" :class="{ 'is-active': settingsTab === 'appearance' }" @click="settingsTab = 'appearance'">外观与主题</button>
-          </div>
-        </div>
-
-        <form class="zen-settings-form" @submit.prevent="saveSettings">
-          <div v-if="settingsTab === 'download'" class="zen-settings-grid">
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-blue"><AppIcon name="settings" :size="18" /></span>
-                <div>
-                  <h2>保存与并发</h2>
-                  <p>控制服务端落盘目录与下载请求默认凭据</p>
-                </div>
-              </div>
-              <label for="save-dir">文件保存目录</label>
-              <input id="save-dir" v-model="config.saveDir" required />
-              <p class="field-help">运行下载器的服务端目录路径。</p>
-
-              <div class="form-grid">
-                <div>
-                  <label for="threads">每任务并发分片</label>
-                  <input id="threads" v-model.number="config.threadNum" type="number" min="1" max="16" required />
-                </div>
-                <div>
-                  <label for="parallel">同时下载任务</label>
-                  <input id="parallel" v-model.number="config.maxDownloads" type="number" min="1" max="5" required />
-                </div>
-              </div>
-
-              <label for="default-headers">默认请求头</label>
-              <textarea id="default-headers" v-model="config.headers" rows="3" class="mono" placeholder="Referer: https://example.com/&#10;Cookie: ..." spellcheck="false" />
-              <p class="field-help">所有新任务共享；单个任务填写的同名请求头优先。</p>
-            </section>
-
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-teal"><AppIcon name="folder" :size="18" /></span>
-                <div>
-                  <h2>合并与缓存</h2>
-                  <p>配置 FFmpeg 转封装与分片缓存保留策略</p>
-                </div>
-              </div>
-              <label for="ffmpeg">FFmpeg 路径 <span class="field-note">留空使用系统 PATH</span></label>
-              <input id="ffmpeg" v-model="config.ffmpegPath" placeholder="ffmpeg" />
-
-              <label for="merge-timeout">合并无进展超时（秒）</label>
-              <input id="merge-timeout" v-model.number="config.mergeTimeout" type="number" min="15" max="3600" required />
-
-              <label class="check-field zen-nested-check">
-                <input v-model="config.delCache" type="checkbox" />
-                <span>合并成功后清理分片缓存<small>失败和暂停时始终保留，方便断点续传。</small></span>
-              </label>
-            </section>
+        <!-- ==================== SETTINGS VIEW ==================== -->
+        <template v-else>
+          <div class="sd-topbar">
+            <div class="sd-page-title">
+              <h1>系统设置</h1>
+              <p>服务端落盘策略、并发引擎、网络代理与外观偏好</p>
+            </div>
+            <div class="sd-segmented" role="tablist" aria-label="设置分类" @keydown="navigateSettingsTabs">
+              <button id="settings-download-tab" type="button" role="tab" :tabindex="settingsTab === 'download' ? 0 : -1" :aria-selected="settingsTab === 'download'" :class="{ 'is-active': settingsTab === 'download' }" @click="settingsTab = 'download'">下载与合并</button>
+              <button id="settings-network-tab" type="button" role="tab" :tabindex="settingsTab === 'network' ? 0 : -1" :aria-selected="settingsTab === 'network'" :class="{ 'is-active': settingsTab === 'network' }" @click="settingsTab = 'network'">网络与脚本</button>
+              <button id="settings-appearance-tab" type="button" role="tab" :tabindex="settingsTab === 'appearance' ? 0 : -1" :aria-selected="settingsTab === 'appearance'" :class="{ 'is-active': settingsTab === 'appearance' }" @click="settingsTab = 'appearance'">外观与会话</button>
+            </div>
           </div>
 
-          <div v-else-if="settingsTab === 'network'" class="zen-settings-stack">
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-purple"><AppIcon name="link" :size="18" /></span>
-                <div>
-                  <h2>网络代理与配套工具</h2>
-                  <p>配置出站 HTTP 代理或安装浏览器发送脚本</p>
+          <form @submit.prevent="saveSettings">
+            <div v-if="settingsTab === 'download'" class="sd-two-col">
+              <section class="sd-card">
+                <div class="sd-card-head">
+                  <div class="sd-card-head-title">
+                    <span class="sd-card-icon blue"><AppIcon name="settings" :size="18" /></span>
+                    <div>
+                      <h2>保存与并发引擎</h2>
+                      <p>控制服务端落盘目录与下载请求默认凭据</p>
+                    </div>
+                  </div>
+                </div>
+
+                <label class="field-label" for="save-dir">文件保存目录</label>
+                <input id="save-dir" v-model="config.saveDir" required />
+                <p class="field-help">运行下载器的服务端目录路径。</p>
+
+                <div class="form-grid" style="margin-top: 12px">
+                  <div>
+                    <label class="field-label" style="margin-top: 0" for="threads">每任务并发分片</label>
+                    <input id="threads" v-model.number="config.threadNum" type="number" min="1" max="16" required />
+                  </div>
+                  <div>
+                    <label class="field-label" style="margin-top: 0" for="parallel">同时下载任务</label>
+                    <input id="parallel" v-model.number="config.maxDownloads" type="number" min="1" max="5" required />
+                  </div>
+                </div>
+
+                <label class="field-label" for="default-headers">默认请求头</label>
+                <textarea id="default-headers" v-model="config.headers" rows="3" class="mono" placeholder="Referer: https://example.com/&#10;Cookie: ..." spellcheck="false" />
+                <p class="field-help">所有新任务共享；单个任务填写的同名请求头优先。</p>
+              </section>
+
+              <section class="sd-card">
+                <div class="sd-card-head">
+                  <div class="sd-card-head-title">
+                    <span class="sd-card-icon teal"><AppIcon name="folder" :size="18" /></span>
+                    <div>
+                      <h2>FFmpeg 合并与缓存</h2>
+                      <p>配置 FFmpeg 转封装与分片缓存保留策略</p>
+                    </div>
+                  </div>
+                </div>
+
+                <label class="field-label" for="ffmpeg">FFmpeg 路径 <span class="field-note">留空使用系统 PATH</span></label>
+                <input id="ffmpeg" v-model="config.ffmpegPath" placeholder="ffmpeg" />
+
+                <label class="field-label" for="merge-timeout">合并无进展超时（秒）</label>
+                <input id="merge-timeout" v-model.number="config.mergeTimeout" type="number" min="15" max="3600" required />
+
+                <label class="check-field">
+                  <input v-model="config.delCache" type="checkbox" />
+                  <span>合并成功后清理分片缓存<small>失败和暂停时始终保留，方便断点续传。</small></span>
+                </label>
+              </section>
+            </div>
+
+            <div v-else-if="settingsTab === 'network'" class="sd-card">
+              <div class="sd-card-head">
+                <div class="sd-card-head-title">
+                  <span class="sd-card-icon purple"><AppIcon name="link" :size="18" /></span>
+                  <div>
+                    <h2>网络代理与配套脚本</h2>
+                    <p>配置出站 HTTP 代理或安装浏览器嗅探发送脚本</p>
+                  </div>
                 </div>
               </div>
 
-              <div class="zen-network-row">
+              <div class="sd-network-grid">
                 <div>
-                  <label for="proxy-mode">网络代理</label>
+                  <label class="field-label" style="margin-top: 0" for="proxy-mode">网络代理</label>
                   <select id="proxy-mode" v-model="config.proxyMode">
                     <option value="system">使用系统环境变量</option>
                     <option value="disabled">不使用代理</option>
@@ -2999,189 +2964,142 @@ onBeforeUnmount(() => {
                   </select>
 
                   <template v-if="config.proxyMode === 'custom'">
-                    <label for="proxy-url">代理地址</label>
+                    <label class="field-label" for="proxy-url">代理地址</label>
                     <input id="proxy-url" v-model="config.proxyUrl" type="url" placeholder="http://127.0.0.1:7890" required />
                   </template>
+
+                  <label class="field-label" for="no-proxy">绕过代理列表 (No Proxy) <span class="field-note">可选，逗号分隔</span></label>
+                  <input id="no-proxy" v-model="config.noProxy" placeholder="localhost,127.0.0.1,.local" />
                 </div>
 
-                <div class="zen-nested-box">
-                  <div class="zen-nested-copy">
-                    <strong>脚本猫播放页发送</strong>
-                    <p>安装脚本后可在播放页嗅探媒体和字幕并直接发送到本下载器。</p>
+                <div class="sd-inset-box">
+                  <strong>脚本猫播放页嗅探脚本</strong>
+                  <p>安装后可在浏览器播放页一键嗅探 M3U8、MP4 与外挂字幕，并直接发送至本下载器队列。</p>
+                  <div>
+                    <a class="btn btn-primary" href="/scriptcat.user.js" target="_blank" rel="noopener noreferrer">
+                      <AppIcon name="script" :size="15" /><span>安装脚本猫脚本</span>
+                    </a>
                   </div>
-                  <a class="button secondary" href="/scriptcat.user.js" target="_blank" rel="noopener noreferrer">
-                    <AppIcon name="script" :size="16" />
-                    <span>安装脚本猫脚本</span>
-                  </a>
                 </div>
               </div>
-            </section>
-          </div>
+            </div>
 
-          <div v-else class="zen-settings-grid">
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-orange"><AppIcon name="palette" :size="18" /></span>
-                <div>
-                  <h2>界面皮肤</h2>
-                  <p>在两套正式视觉语言之间即时切换</p>
-                </div>
-              </div>
-
-              <div class="zen-choice-grid two">
-                <button type="button" class="zen-choice-card" :aria-pressed="skin === 'apple'" @click="setSkin('apple')">
-                  <div class="zen-choice-head">
-                    <strong>Apple 清爽卡片</strong>
-                    <span class="zen-swatch"><i style="background:#edf0f5" /><i style="background:#007aff" /></span>
+            <div v-else class="sd-card">
+              <div class="sd-card-head">
+                <div class="sd-card-head-title">
+                  <span class="sd-card-icon blue"><AppIcon name="sun" :size="18" /></span>
+                  <div>
+                    <h2>显示模式与登录会话</h2>
+                    <p>偏好自动保存在当前浏览器，即时生效</p>
                   </div>
-                  <p>纯白实心卡片、柔和蓝主色与大圆角，克制无毛玻璃干扰。</p>
-                </button>
-
-                <button type="button" class="zen-choice-card" :aria-pressed="skin === 'meridian'" @click="setSkin('meridian')">
-                  <div class="zen-choice-head">
-                    <strong>Meridian 橙彩玻璃</strong>
-                    <span class="zen-swatch"><i style="background:#f4f4f6" /><i style="background:#ff6a00" /></span>
-                  </div>
-                  <p>悬浮毛玻璃顶栏、嵌套底色层级与高对比暖橙交互点缀。</p>
-                </button>
-              </div>
-            </section>
-
-            <section class="zen-panel zen-settings-card">
-              <div class="zen-card-head">
-                <span class="zen-icon zen-section-icon zen-icon-blue"><AppIcon name="sun" :size="18" /></span>
-                <div>
-                  <h2>显示模式</h2>
-                  <p>独立于皮肤选择明暗色彩模式</p>
                 </div>
               </div>
 
-              <div class="zen-choice-grid three">
-                <button type="button" class="zen-choice-card" :aria-pressed="themeMode === 'system'" @click="setThemeMode('system')">
+              <div class="sd-choice-grid">
+                <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'system'" @click="setThemeMode('system')">
                   <strong>跟随系统</strong>
                   <p>自动匹配操作系统深浅色偏好。</p>
                 </button>
-                <button type="button" class="zen-choice-card" :aria-pressed="themeMode === 'light'" @click="setThemeMode('light')">
+                <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'light'" @click="setThemeMode('light')">
                   <strong>浅色模式</strong>
-                  <p>明亮高清晰日间工作台。</p>
+                  <p>明亮高清晰日间原生工作台。</p>
                 </button>
-                <button type="button" class="zen-choice-card" :aria-pressed="themeMode === 'dark'" @click="setThemeMode('dark')">
+                <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'dark'" @click="setThemeMode('dark')">
                   <strong>深色模式</strong>
                   <p>低眩光暗色画布，夜间更护眼。</p>
                 </button>
               </div>
 
-              <p class="zen-pref-note">外观与主题偏好自动保存于当前浏览器，即时生效，无需提交服务端。</p>
-
-              <div v-if="token" class="zen-nested-box zen-session-box">
-                <div class="zen-nested-copy">
+              <div v-if="token" class="sd-inset-box" style="margin-top: 16px; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap">
+                <div>
                   <strong>当前浏览器登录状态</strong>
-                  <p>退出后会清除此浏览器保存的访问密码，并要求重新验证。</p>
+                  <p style="margin-top: 2px">退出后会清除此浏览器保存的访问密码，并要求重新验证。</p>
                 </div>
-                <button type="button" class="button secondary" @click="logout">
-                  <AppIcon name="logout" :size="15" />
-                  <span>退出登录</span>
+                <button type="button" class="btn btn-secondary" @click="logout">
+                  <AppIcon name="logout" :size="15" /><span>退出登录</span>
                 </button>
               </div>
-            </section>
-          </div>
+            </div>
 
-          <div v-if="settingsTab !== 'appearance'" class="zc-savebar">
-            <p v-if="settingsError" class="form-error" role="alert">{{ settingsError }}</p>
-            <span v-else class="zc-save-hint">修改保存后立即同步至下载器服务端</span>
-            <button type="submit" class="button primary" :disabled="settingsBusy || connection !== 'online'">
-              <span v-if="settingsBusy" class="spinner" />
-              {{ settingsBusy ? '保存中…' : '保存设置' }}
-            </button>
-          </div>
-        </form>
-      </template>
-    </main>
+            <div v-if="settingsTab !== 'appearance'" class="sd-savebar">
+              <p v-if="settingsError" class="form-error" style="margin: 0" role="alert">{{ settingsError }}</p>
+              <span v-else class="sd-save-hint">修改保存后立即同步至下载器服务端</span>
+              <button type="submit" class="btn btn-primary" :disabled="settingsBusy || connection !== 'online'">
+                <span v-if="settingsBusy" class="spinner" />
+                <span>{{ settingsBusy ? '保存中…' : '保存设置' }}</span>
+              </button>
+            </div>
+          </form>
+        </template>
+      </main>
+    </div>
 
-    <nav class="zen-mobile-tabbar" aria-label="移动端导航">
-      <button
-        type="button"
-        class="zen-mobile-tab"
-        :aria-current="view === 'tasks' && !newDownloadOpen ? 'page' : undefined"
-        @click="closeModal(); view = 'tasks'"
-      >
+    <!-- Mobile Sticky Translucent 5-Tab Bottom Bar -->
+    <nav class="sd-mobile-tabbar" aria-label="移动端导航">
+      <button type="button" class="sd-mobile-tab" :aria-current="view === 'tasks' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); view = 'tasks'">
         <AppIcon name="layers" :size="20" />
         <span>任务</span>
-        <span v-if="active.length" class="zen-mobile-badge">{{ active.length }}</span>
+        <span v-if="active.length" class="sd-mobile-badge">{{ active.length }}</span>
       </button>
-      <button
-        type="button"
-        class="zen-mobile-tab primary-action"
-        :aria-current="newDownloadOpen ? 'page' : undefined"
-        @click="newDownload('download')"
-      >
-        <AppIcon name="plus" :size="20" />
-        <span>新建</span>
-      </button>
-      <button
-        type="button"
-        class="zen-mobile-tab"
-        :aria-current="view === 'rss' && !newDownloadOpen ? 'page' : undefined"
-        @click="closeModal(); openRss(true)"
-      >
+      <button type="button" class="sd-mobile-tab" :aria-current="view === 'rss' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); openRss(true)">
         <AppIcon name="rss" :size="20" />
         <span>订阅</span>
-        <span v-if="rssUnreadTotal" class="zen-mobile-badge">{{ rssUnreadTotal }}</span>
+        <span v-if="rssUnreadTotal" class="sd-mobile-badge">{{ rssUnreadTotal }}</span>
       </button>
-      <button
-        type="button"
-        class="zen-mobile-tab"
-        :aria-current="view === 'scrape' && !newDownloadOpen ? 'page' : undefined"
-        @click="closeModal(); view = 'scrape'"
-      >
+      <button type="button" class="sd-mobile-tab primary-fab" :aria-current="newDownloadOpen ? 'page' : undefined" aria-label="新建下载" @click="newDownload('download')">
+        <span class="sd-mobile-fab-circle"><AppIcon name="plus" :size="20" /></span>
+      </button>
+      <button type="button" class="sd-mobile-tab" :aria-current="view === 'scrape' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); view = 'scrape'">
         <AppIcon name="film" :size="20" />
         <span>刮削</span>
-        <span v-if="scrapeJob?.status === 'running'" class="zen-mobile-badge">{{ scrapePercent }}%</span>
+        <span v-if="scrapeJob?.status === 'running'" class="sd-mobile-badge">{{ scrapePercent }}%</span>
       </button>
-      <button
-        type="button"
-        class="zen-mobile-tab"
-        :aria-current="view === 'settings' && !newDownloadOpen ? 'page' : undefined"
-        @click="closeModal(); openSettings()"
-      >
+      <button type="button" class="sd-mobile-tab" :aria-current="view === 'settings' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); openSettings()">
         <AppIcon name="settings" :size="20" />
         <span>设置</span>
       </button>
     </nav>
 
-    <div v-if="notice" class="toast" :class="{ error: noticeError }" role="status">
-      <AppIcon :name="noticeError ? 'info' : 'check'" :size="18" />
+    <!-- Toast Notification -->
+    <div v-if="notice" class="sd-toast" :class="{ error: noticeError }" role="status">
+      <AppIcon :name="noticeError ? 'alert' : 'check'" :size="17" />
       <span>{{ notice }}</span>
-      <button type="button" class="icon-button" aria-label="关闭提示" @click="notice = ''"><AppIcon name="close" :size="16" /></button>
+      <button type="button" class="icon-btn" style="width: 24px; height: 24px" aria-label="关闭提示" @click="notice = ''">
+        <AppIcon name="close" :size="14" />
+      </button>
     </div>
 
+    <!-- Modals & Right Slide-Over Inspector Drawer -->
     <dialog
       ref="modalRef"
-      class="dialog"
-      :class="{ 'zen-drawer': !!detailsUrl, 'zen-dialog': !detailsUrl, 'login-dialog': loginOpen, 'entry-dialog': newDownloadOpen, 'removal-dialog': removeTasks.length || !!rssDeleteSource, 'rss-dialog': rssEditorOpen }"
+      class="sd-dialog"
+      :class="[detailsUrl ? 'sd-drawer' : 'sd-modal', { compact: loginOpen || removeTasks.length > 0 || !!rssDeleteSource }]"
       :aria-label="loginOpen ? '服务访问密码' : newDownloadOpen ? entryTitle : detailsUrl ? '下载详情' : editTask ? '修改请求头' : rssEditorOpen ? (rssEditingSource ? '编辑订阅源' : '添加 RSS 订阅源') : rssDeleteSource ? '删除订阅源' : '移除任务'"
       @cancel.prevent="closeModal"
       @keydown.esc.prevent="closeModal"
       @click="($event.target === modalRef) && closeModal()"
     >
-      <form v-if="modalOpen" @submit.prevent="modalSubmit">
-        <div class="dialog-header">
-          <div class="dialog-heading">
-            <span class="zen-icon dialog-symbol" :class="removeTasks.length || rssDeleteSource ? 'zen-icon-orange' : rssEditorOpen ? 'zen-icon-orange' : entryMode === 'extract' && newDownloadOpen ? 'zen-icon-purple' : 'zen-icon-blue'">
-              <AppIcon :name="loginOpen ? 'bolt' : newDownloadOpen ? (entryMode === 'extract' ? 'link' : 'plus') : detailsUrl ? 'file' : editTask ? 'edit' : rssEditorOpen ? 'rss' : 'trash'" :size="20" />
+      <form v-if="modalOpen" class="sd-dialog-surface" @submit.prevent="modalSubmit">
+        <div class="sd-dialog-head">
+          <div class="sd-dialog-heading">
+            <span class="sd-card-icon" :class="removeTasks.length || rssDeleteSource ? 'red' : rssEditorOpen ? 'amber' : entryMode === 'extract' && newDownloadOpen ? 'purple' : 'blue'">
+              <AppIcon :name="loginOpen ? 'lock' : newDownloadOpen ? (entryMode === 'extract' ? 'link' : 'plus') : detailsUrl ? 'grid' : editTask ? 'edit' : rssEditorOpen ? 'rss' : 'trash'" :size="18" />
             </span>
             <div>
-              <h2>{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h2>
-              <p>{{ loginOpen ? '输入密码以连接服务' : newDownloadOpen ? (entryMode === 'extract' ? '先查找媒体，再选择需要下载的内容' : '粘贴资源地址或平台分享文本，支持批量添加') : detailsUrl ? '查看下载进度与任务状态' : editTask ? '更新访问凭据，保留已下载的缓存' : rssEditorOpen ? '拉取完整订阅列表并配置规则过滤与自动 NFO 刮削' : rssDeleteSource ? '将清理该订阅源及其全部缓存条目' : '选择需要清理的内容，成品文件默认保留' }}</p>
+              <h2>{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片详情') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h2>
+              <p>{{ loginOpen ? '输入访问密码以解锁工作台' : newDownloadOpen ? (entryMode === 'extract' ? '先查找网页媒体，再勾选需要下载的内容' : '粘贴资源地址或平台分享文本，支持批量添加') : detailsUrl ? '实时查看切片状态与任务诊断' : editTask ? '更新访问凭据，保留已下载的分片缓存' : rssEditorOpen ? '拉取完整订阅列表并配置规则过滤与自动 NFO' : rssDeleteSource ? '将清理该订阅源及其全部缓存条目' : '选择需要清理的内容，成品文件默认保留' }}</p>
             </div>
           </div>
-          <button v-if="!loginOpen" type="button" class="icon-button" aria-label="关闭对话框" :disabled="modalBusy" @click="closeModal"><AppIcon name="close" /></button>
+          <button v-if="!loginOpen" type="button" class="icon-btn" aria-label="关闭对话框" :disabled="modalBusy" @click="closeModal">
+            <AppIcon name="close" :size="17" />
+          </button>
         </div>
 
-        <div class="dialog-body">
+        <div class="sd-dialog-body">
+          <!-- Auth Login -->
           <template v-if="loginOpen">
-            <p class="dialog-intro">服务已启用密码保护。勾选下方选项后，同一浏览器下次打开无需重复输入。</p>
-            <label for="password">访问密码</label>
+            <p class="field-help" style="margin-top: 0; margin-bottom: 12px">服务已启用密码保护。勾选下方选项后，同一浏览器下次打开无需重复输入。</p>
+            <label class="field-label" for="password">访问密码</label>
             <input id="password" v-model="password" type="password" autocomplete="current-password" required autofocus />
             <label class="check-field">
               <input v-model="rememberLogin" type="checkbox" />
@@ -3189,22 +3107,23 @@ onBeforeUnmount(() => {
             </label>
           </template>
 
+          <!-- New Download / Web Extract -->
           <template v-else-if="newDownloadOpen">
-            <div class="zen-segmented entry-modes">
+            <div class="sd-segmented full-width">
               <button type="button" :class="{ 'is-active': entryMode === 'download' }" :aria-pressed="entryMode === 'download'" @click="switchEntry('download')">直链 / 分享链接</button>
               <button type="button" :class="{ 'is-active': entryMode === 'extract' }" :aria-pressed="entryMode === 'extract'" @click="switchEntry('extract')">网页提取</button>
             </div>
 
-            <div class="input-caption">
+            <div class="sd-input-caption">
               <label for="urls">{{ entryMode === 'extract' ? '网页或分享链接' : '下载链接' }} <span class="field-note">{{ entryMode === 'extract' ? '最多 20 个网页' : '一行一个，最多 100 个' }}</span></label>
-              <span v-if="lines.length" class="link-count">{{ lines.length }} 个链接</span>
+              <span v-if="lines.length" class="sd-pill blue">{{ lines.length }} 个链接</span>
             </div>
-            <textarea id="urls" ref="inputRef" v-model="urls" class="url-input" rows="5" :placeholder="entryMode === 'extract' ? 'https://example.com/watch/123' : 'https://example.com/index.m3u8'" :disabled="extractBusy" required spellcheck="false" autocapitalize="off" />
+            <textarea id="urls" ref="inputRef" v-model="urls" rows="4" class="mono" :placeholder="entryMode === 'extract' ? 'https://example.com/watch/123' : 'https://example.com/index.m3u8'" :disabled="extractBusy" required spellcheck="false" autocapitalize="off" />
 
             <template v-if="entryMode === 'download'">
-              <div class="form-grid download-options">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="download-type">下载类型</label>
+                  <label class="field-label" style="margin-top: 0" for="download-type">下载类型</label>
                   <select id="download-type" v-model="downloadType">
                     <option value="auto">自动识别（含平台分享链接）</option>
                     <option value="m3u8">M3U8 / HLS 播放列表</option>
@@ -3213,17 +3132,17 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
                 <div>
-                  <label for="filename">文件名称 <span class="field-note">可选</span></label>
+                  <label class="field-label" style="margin-top: 0" for="filename">文件名称 <span class="field-note">可选</span></label>
                   <input id="filename" v-model="title" placeholder="不填则自动生成" maxlength="150" />
                 </div>
               </div>
-              <p class="field-help">支持 M3U8、MP4、VTT 与抖音 / 微博 / 皮皮虾及内置签名站点页面链接。无后缀文件请选择「普通文件」，伪装后缀的播放列表请选择「M3U8」。微博需填写 Cookie。</p>
+              <p class="field-help">支持 M3U8、MP4、VTT 与抖音 / 微博 / 皮皮虾及内置签名站点链接。微博需填写 Cookie。</p>
             </template>
 
             <template v-else>
-              <div class="form-grid extraction-options">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="extract-depth">搜索深度</label>
+                  <label class="field-label" style="margin-top: 0" for="extract-depth">搜索深度</label>
                   <select id="extract-depth" v-model.number="extractDepth" :disabled="extractBusy">
                     <option :value="0">仅当前页面</option>
                     <option :value="1">向下 1 层</option>
@@ -3232,71 +3151,80 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
                 <div>
-                  <label for="extract-path">子页面路径 <span class="field-note">可选</span></label>
+                  <label class="field-label" style="margin-top: 0" for="extract-path">子页面路径 <span class="field-note">可选</span></label>
                   <input id="extract-path" v-model="extractPath" :disabled="extractBusy" placeholder="例如 /play/" />
                 </div>
               </div>
               <p class="field-help">搜索站内链接和播放器 iframe，最多读取 30 页；不会执行网页脚本。</p>
-              <button type="button" class="button secondary extract-run" :disabled="!lines.length || modalBusy" @click="runExtraction">
-                <span v-if="extractBusy" class="spinner" />
-                <AppIcon v-else name="search" :size="16" />
-                {{ extractBusy ? '取消提取' : '解析并提取' }}
-              </button>
+              <div style="margin-top: 10px">
+                <button type="button" class="btn btn-soft-accent" :disabled="!lines.length || modalBusy" @click="runExtraction">
+                  <span v-if="extractBusy" class="spinner" />
+                  <AppIcon v-else name="search" :size="15" />
+                  <span>{{ extractBusy ? '取消提取' : '解析并提取' }}</span>
+                </button>
+              </div>
 
-              <section v-if="extracted" class="extraction-result" aria-label="提取结果">
-                <div class="extraction-summary">
+              <section v-if="extracted" class="sd-extract-result" aria-label="提取结果">
+                <div class="sd-extract-summary">
                   <label class="task-checkbox">
                     <input type="checkbox" :checked="!!extracted.items.length && selectedExtracted.length === extracted.items.length" :indeterminate="selectedExtracted.length > 0 && selectedExtracted.length < extracted.items.length" :disabled="!extracted.items.length" @change="toggleExtractedAll" />
                     <span>找到 {{ extracted.items.length }} 个，已选 {{ selectedExtracted.length }} 个</span>
                   </label>
-                  <small>已读取 {{ extracted.pagesVisited }} 页</small>
+                  <span>已读取 {{ extracted.pagesVisited }} 页</span>
                 </div>
                 <p v-if="!extracted.items.length" class="field-help">未找到可下载的媒体。可调整深度、补充 Cookie，或使用实际播放页地址。</p>
-                <ul v-else class="extracted-list">
+                <ul v-else class="sd-extract-list">
                   <li v-for="item in extracted.items" :key="item.url">
-                    <label class="extracted-item">
+                    <label class="sd-extract-item">
                       <input v-model="extractedSelection" type="checkbox" :value="item.url" />
-                      <span>
+                      <span class="sd-extract-item-copy">
                         <strong>{{ item.title || host(item.url) }}</strong>
                         <small>{{ item.platform || item.type.toUpperCase() }} · {{ host(item.source) }}</small>
-                        <span class="extracted-url" :title="item.url">{{ item.url }}</span>
+                        <span class="sd-extract-url" :title="item.url">{{ item.url }}</span>
                       </span>
                     </label>
                   </li>
                 </ul>
                 <p v-if="extracted.truncated" class="field-help">已达到提取上限，可缩小范围后继续提取。</p>
-                <details v-if="extracted.errors.length" class="extraction-errors">
+                <details v-if="extracted.errors.length" style="margin-top: 8px; font-size: 12px; color: var(--red-text)">
                   <summary>{{ extracted.errors.length }} 个页面提取失败，查看原因</summary>
-                  <p v-for="error in extracted.errors" :key="error.url">{{ host(error.url) }}：{{ error.message }}</p>
+                  <p v-for="error in extracted.errors" :key="error.url" style="margin: 4px 0 0">{{ host(error.url) }}：{{ error.message }}</p>
                 </details>
               </section>
             </template>
 
-            <button type="button" class="advanced-toggle" :aria-expanded="advanced" aria-controls="request-options" @click="advanced = !advanced">
+            <button type="button" class="sd-advanced-toggle" :aria-expanded="advanced" aria-controls="request-options" @click="advanced = !advanced">
               <span>请求头设置 <small>自动携带 Referer 与 User-Agent</small></span>
-              <AppIcon name="chevron" :size="16" :class="{ rotated: advanced }" />
+              <AppIcon name="chevron" :size="15" :class="{ rotated: advanced }" />
             </button>
-            <div v-show="advanced" id="request-options">
-              <label for="referer">来源页 Referer</label>
+            <div v-show="advanced" id="request-options" style="margin-top: 10px">
+              <label class="field-label" for="referer">来源页 Referer</label>
               <input id="referer" v-model="source" type="url" :placeholder="originHint" />
               <p class="field-help">有防盗链时填视频的实际播放页面；留空使用资源域名。</p>
-              <label for="headers">附加请求头</label>
+              <label class="field-label" for="headers">附加请求头</label>
               <textarea id="headers" v-model="headers" class="mono" rows="3" placeholder="Cookie: ...&#10;User-Agent: ..." spellcheck="false" />
               <p class="field-help">支持每行「名称: 值」或 JSON，同名字段覆盖默认设置。</p>
             </div>
           </template>
 
+          <!-- Task Details / HLS Segment Inspector Drawer -->
           <template v-else-if="detailsUrl && detailsTask">
-            <div class="detail-file">
-              <span class="zen-format-badge" :class="`tone-${formatTone(detailsTask)}`">{{ kind(detailsTask) }}</span>
-              <strong>{{ name(detailsTask) }}</strong>
-              <span class="zen-status" :class="detailsTask.status">{{ label(detailsTask) }}</span>
+            <div class="sd-detail-summary">
+              <div class="sd-detail-summary-top">
+                <span class="sd-pill" :class="formatTone(detailsTask)">{{ kind(detailsTask) }}</span>
+                <strong :title="name(detailsTask)">{{ name(detailsTask) }}</strong>
+                <span class="sd-pill" :class="detailsTask.status">{{ label(detailsTask) }}</span>
+              </div>
+              <a v-if="detailsTask.options?.sourceUrl" :href="detailsTask.options.sourceUrl" target="_blank" rel="noreferrer noopener" style="font-size: 12px; word-break: break-all">{{ detailsTask.options.sourceUrl }}</a>
+              <div v-if="!isFile(detailsTask)" style="display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary)" class="tabular">
+                <span>已下载分片 <b>{{ segmentCounts.done }}</b> / {{ segments.items.length || detailsTask.tsCount || 0 }}</span>
+                <span>{{ bytes(detailsTask.downloadedSize) }}</span>
+              </div>
             </div>
-            <p v-if="detailsTask.options?.sourceUrl" class="field-help">来源详情页：<a :href="detailsTask.options.sourceUrl" target="_blank" rel="noreferrer noopener">{{ detailsTask.options.sourceUrl }}</a></p>
 
             <template v-if="isFile(detailsTask)">
-              <dl class="file-details">
-                <div><dt>文件类型</dt><dd>{{ kind(detailsTask) }} 直链文件</dd></div>
+              <dl class="sd-file-dl">
+                <div><dt>文件类型</dt><dd>{{ kind(detailsTask) }} 直链</dd></div>
                 <div><dt>下载大小</dt><dd>{{ bytes(detailsTask.downloadedSize) }} / {{ detailsTask.size ? bytes(detailsTask.size) : '未知' }}</dd></div>
                 <div><dt>下载速度</dt><dd>{{ detailsTask.status === 'resume' ? detailsTask.speedDesc || '0 B/s' : '—' }}</dd></div>
               </dl>
@@ -3305,63 +3233,75 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else>
-              <div class="segment-summary">
-                <strong>已下载分片 <b>{{ segmentCounts.done }}</b><span>/ {{ segments.items.length || detailsTask.tsCount || 0 }}</span></strong>
-                <span>{{ bytes(detailsTask.downloadedSize) }}</span>
-              </div>
-              <fieldset class="zen-segmented segment-legend">
+              <fieldset class="sd-segmented full-width">
                 <legend class="sr-only">筛选分片</legend>
                 <button type="button" :class="{ 'is-active': segmentFilter === 'all' }" @click="filterSegments('all')">全部</button>
-                <button type="button" class="done" :class="{ 'is-active': segmentFilter === 'done' }" @click="filterSegments('done')"><i />已完成 {{ segmentCounts.done }}</button>
-                <button type="button" class="error" :class="{ 'is-active': segmentFilter === 'error' }" @click="filterSegments('error')"><i />失败 {{ segmentCounts.error }}</button>
-                <button type="button" class="pending" :class="{ 'is-active': segmentFilter === 'pending' }" @click="filterSegments('pending')"><i />未完成 {{ segmentCounts.pending }}</button>
+                <button type="button" :class="{ 'is-active': segmentFilter === 'done' }" @click="filterSegments('done')">已完成 {{ segmentCounts.done }}</button>
+                <button type="button" :class="{ 'is-active': segmentFilter === 'error', 'is-danger': segmentCounts.error > 0 }" @click="filterSegments('error')">失败 {{ segmentCounts.error }}</button>
+                <button type="button" :class="{ 'is-active': segmentFilter === 'pending' }" @click="filterSegments('pending')">未完成 {{ segmentCounts.pending }}</button>
               </fieldset>
+
               <p v-if="segmentError" class="form-error" role="alert">{{ segmentError }}</p>
-              <div v-if="segmentLoading" class="segment-empty"><span class="spinner" />正在读取分片状态…</div>
-              <div v-else-if="!pageSegments.length" class="segment-empty">{{ segments.items.length ? '没有符合条件的分片' : '解析完成后将在这里显示分片状态' }}</div>
-              <div v-else class="segment-grid">
-                <button v-for="segment in pageSegments" :key="segment.index" type="button" :class="[segment.status, { inspected: selectedSegment === segment.index }]" :aria-label="`分片 ${segment.index + 1}：${segmentLabels[segment.status]}`" :title="segment.error || `分片 ${segment.index + 1} · ${segmentLabels[segment.status]}`" @click="selectedSegment = segment.index">{{ segment.index + 1 }}</button>
+              <div v-if="segmentLoading" class="sd-empty" style="padding: 28px 12px"><span class="spinner" /><p>正在读取分片状态…</p></div>
+              <div v-else-if="!pageSegments.length" class="sd-empty" style="padding: 28px 12px">
+                <p>{{ segments.items.length ? '没有符合条件的分片' : '解析完成后将在这里显示分片状态' }}</p>
               </div>
-              <div v-if="segmentPages > 1" class="segment-pagination">
-                <button type="button" class="button secondary" :disabled="segmentPage === 1" @click="segmentPage--">上一页</button>
-                <span>{{ segmentPage }} / {{ segmentPages }}</span>
-                <button type="button" class="button secondary" :disabled="segmentPage === segmentPages" @click="segmentPage++">下一页</button>
+              <div v-else class="sd-segment-grid">
+                <button
+                  v-for="segment in pageSegments"
+                  :key="segment.index"
+                  type="button"
+                  class="sd-segment-tile"
+                  :class="[segment.status, { inspected: selectedSegment === segment.index }]"
+                  :aria-label="`分片 ${segment.index + 1}：${segmentLabels[segment.status]}`"
+                  :title="segment.error || `分片 ${segment.index + 1} · ${segmentLabels[segment.status]}`"
+                  @click="selectedSegment = segment.index"
+                >{{ segment.index + 1 }}</button>
               </div>
-              <div v-if="inspectedSegment" class="segment-inspector">
-                <strong>分片 {{ inspectedSegment.index + 1 }} · {{ segmentLabels[inspectedSegment.status] }}</strong>
-                <span>{{ bytes(inspectedSegment.size) }} · {{ inspectedSegment.attempts }} 次下载尝试</span>
+
+              <div v-if="segmentPages > 1" class="sd-segment-pagination">
+                <button type="button" class="btn btn-sm btn-secondary" :disabled="segmentPage === 1" @click="segmentPage--">上一页</button>
+                <span>第 {{ segmentPage }} / {{ segmentPages }} 页</span>
+                <button type="button" class="btn btn-sm btn-secondary" :disabled="segmentPage === segmentPages" @click="segmentPage++">下一页</button>
+              </div>
+
+              <div v-if="inspectedSegment" class="sd-segment-inspector" :class="{ error: inspectedSegment.status === 'error' }">
+                <strong>分片 #{{ inspectedSegment.index + 1 }} · {{ segmentLabels[inspectedSegment.status] }}</strong>
+                <span class="field-note">{{ bytes(inspectedSegment.size) }} · 已尝试 {{ inspectedSegment.attempts }} 次</span>
                 <p v-if="inspectedSegment.error">{{ inspectedSegment.error }}</p>
               </div>
-              <p class="field-help">绿色已完成，蓝色正在下载，红色失败，灰色尚未完成。点击编号可查看详情。</p>
+              <p class="field-help">绿色已完成，蓝色下载中，红色失败，灰色未完成。点击编号可查看单分片诊断信息。</p>
             </template>
           </template>
 
+          <!-- Edit Task Headers -->
           <template v-else-if="editTask">
-            <p class="dialog-intro">分片缓存会保留。更新后将自动继续下载。</p>
-            <p class="edit-url">{{ editTask.url }}</p>
-            <label for="edit-headers">本任务请求头</label>
+            <p class="field-help" style="margin-top: 0">分片缓存会保留，更新请求头后将自动继续下载。</p>
+            <p class="sd-edit-url">{{ editTask.url }}</p>
+            <label class="field-label" for="edit-headers">本任务请求头</label>
             <textarea id="edit-headers" v-model="editHeaders" rows="7" class="mono" placeholder="Referer: https://example.com/" spellcheck="false" />
             <p class="field-help">支持 JSON 或每行「名称: 值」。不填时使用默认设置和自动请求头。</p>
           </template>
 
+          <!-- RSS Source 3-Tab Editor -->
           <template v-else-if="rssEditorOpen">
-            <div class="zen-segmented zen-rss-editor-tabs" role="tablist" aria-label="订阅源设置标签">
+            <div class="sd-segmented full-width" role="tablist" aria-label="订阅源设置标签" style="margin-bottom: 14px">
               <button type="button" role="tab" :aria-selected="rssEditorTab === 'basic'" :class="{ 'is-active': rssEditorTab === 'basic' }" @click="rssEditorTab = 'basic'">基本</button>
               <button type="button" role="tab" :aria-selected="rssEditorTab === 'filter'" :class="{ 'is-active': rssEditorTab === 'filter' }" @click="rssEditorTab = 'filter'">过滤</button>
               <button type="button" role="tab" :aria-selected="rssEditorTab === 'advanced'" :class="{ 'is-active': rssEditorTab === 'advanced' }" @click="rssEditorTab = 'advanced'">高级与 NFO</button>
             </div>
 
             <template v-if="rssEditorTab === 'basic'">
-              <label for="rss-form-mode">来源类型</label>
+              <label class="field-label" for="rss-form-mode">来源类型</label>
               <select id="rss-form-mode" v-model="rssForm.mode">
                 <option value="rss">RSS / Atom 订阅 (XML)</option>
                 <option value="html">公开列表页 (HTML)</option>
               </select>
 
-              <label for="rss-form-url">订阅地址</label>
-              <div class="zen-rss-validate-row">
+              <label class="field-label" for="rss-form-url">订阅地址</label>
+              <div class="sd-rss-validate-row">
                 <input id="rss-form-url" v-model="rssForm.url" type="url" placeholder="https://example.com/rss.xml" required />
-                <button type="button" class="button secondary" :disabled="!rssForm.url.trim() || rssValidateBusy || modalBusy" @click="validateRssUrl">
+                <button type="button" class="btn btn-secondary" :disabled="!rssForm.url.trim() || rssValidateBusy || modalBusy" @click="validateRssUrl">
                   <span v-if="rssValidateBusy" class="spinner mini" />
                   <span>{{ rssValidateBusy ? '验证中…' : '验证并预览' }}</span>
                 </button>
@@ -3369,12 +3309,12 @@ onBeforeUnmount(() => {
               <p v-if="rssValidateError" class="form-error" role="alert">{{ rssValidateError }}</p>
               <p v-else-if="rssValidateResult" class="field-help">验证成功：{{ rssValidateResult.feedTitle }}（共 {{ rssValidateResult.totalItems }} 条）</p>
 
-              <label for="rss-form-name">显示名称 <span class="field-note">留空自动使用域名或 Feed 标题</span></label>
+              <label class="field-label" for="rss-form-name">显示名称 <span class="field-note">留空自动使用域名或 Feed 标题</span></label>
               <input id="rss-form-name" v-model="rssForm.name" maxlength="80" placeholder="例如 订阅源名称" />
 
-              <div class="form-grid">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="rss-form-interval">抓取间隔</label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-interval">抓取间隔</label>
                   <select id="rss-form-interval" v-model.number="rssForm.intervalMinutes">
                     <option :value="10">每 10 分钟</option>
                     <option :value="30">每 30 分钟</option>
@@ -3386,64 +3326,65 @@ onBeforeUnmount(() => {
                   </select>
                 </div>
                 <div>
-                  <label for="rss-form-max">每轮自动下载上限 (1–100)</label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-max">每轮自动下载上限 (1–100)</label>
                   <input id="rss-form-max" v-model.number="rssForm.maxPerFetch" type="number" min="1" max="100" required />
                 </div>
               </div>
 
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="rssForm.enabled" type="checkbox" />
                 <span>启用定时抓取<small>停用后保留已拉取历史条目，停止后台定时请求。</small></span>
               </label>
-
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="rssForm.autoDownload" type="checkbox" />
-                <span>自动下载新命中条目<small>默认关闭（收集模式：历史全部入库为新条目供手动勾选）；开启后首轮历史标为“历史跳过”，仅自动下此后新增条目。</small></span>
+                <span>自动下载新命中条目<small>默认关闭（收集模式）；开启后首轮历史标为「历史跳过」，仅自动下此后新增条目。</small></span>
               </label>
             </template>
 
             <template v-else-if="rssEditorTab === 'filter'">
-              <label for="rss-form-include">包含关键词 <span class="field-note">“|”表示或，“空格”表示且</span></label>
+              <label class="field-label" for="rss-form-include">包含关键词 <span class="field-note">“|”表示或，“空格”表示且</span></label>
               <input id="rss-form-include" v-model="rssForm.includePattern" placeholder="例如 1080p 高清|完整版" />
 
-              <label for="rss-form-exclude">排除关键词</label>
+              <label class="field-label" for="rss-form-exclude">排除关键词</label>
               <input id="rss-form-exclude" v-model="rssForm.excludePattern" placeholder="例如 预告|花絮" />
 
-              <div class="form-grid">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="rss-form-sizemin">体积下限 <span class="field-note">仅对已知体积生效</span></label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-sizemin">体积下限 <span class="field-note">仅已知体积生效</span></label>
                   <input id="rss-form-sizemin" v-model="rssForm.sizeMinText" placeholder="例如 200 MB" />
                 </div>
                 <div>
-                  <label for="rss-form-sizemax">体积上限</label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-sizemax">体积上限</label>
                   <input id="rss-form-sizemax" v-model="rssForm.sizeMaxText" placeholder="例如 4 GB" />
                 </div>
               </div>
 
-              <label for="rss-form-pattern">详情页链接筛选词 <span class="field-note">可选</span></label>
+              <label class="field-label" for="rss-form-pattern">详情页链接筛选词 <span class="field-note">可选</span></label>
               <input id="rss-form-pattern" v-model="rssForm.itemPattern" placeholder="例如 /v/ 或 /watch/" />
 
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="rssForm.useRegex" type="checkbox" />
                 <span>包含 / 排除按正则表达式解析<small>语法错误时安全放行，避免静默漏下。</small></span>
               </label>
-
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="rssForm.smartEpisode" type="checkbox" />
                 <span>智能剧集去重<small>识别 S01E02 / 第12集 / EP12 等集数键，同集只下载一次。</small></span>
               </label>
 
-              <div v-if="rssFilterPreview.total || rssFilterPreview.sizeError" class="zen-rss-preview-box">
-                <p v-if="rssFilterPreview.sizeError" class="form-error" role="alert">{{ rssFilterPreview.sizeError }}</p>
+              <div v-if="rssFilterPreview.total || rssFilterPreview.sizeError" class="sd-rss-preview-box">
+                <p v-if="rssFilterPreview.sizeError" class="form-error" style="margin: 0" role="alert">{{ rssFilterPreview.sizeError }}</p>
                 <template v-else>
-                  <div class="zen-rss-preview-head">
+                  <div class="sd-rss-preview-head">
                     <span>样本过滤预览（共 {{ rssFilterPreview.total }} 条）</span>
-                    <span>通过 {{ rssFilterPreview.accepted }} / 拦截 {{ rssFilterPreview.rejected }}</span>
+                    <span class="sd-task-badges">
+                      <span class="sd-pill green">通过 {{ rssFilterPreview.accepted }}</span>
+                      <span class="sd-pill red">拦截 {{ rssFilterPreview.rejected }}</span>
+                    </span>
                   </div>
-                  <ul class="zen-rss-preview-list">
+                  <ul class="sd-rss-preview-list">
                     <li v-for="row in rssFilterPreview.rows" :key="row.guid">
                       <span :title="row.title">{{ row.title }}</span>
-                      <b :class="row.pass ? 'pass' : 'drop'">{{ row.label }}</b>
+                      <span class="sd-pill" :class="row.pass ? 'green' : 'red'">{{ row.label }}</span>
                     </li>
                   </ul>
                 </template>
@@ -3452,41 +3393,41 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else>
-              <label for="rss-form-savedir">下载保存目录 <span class="field-note">留空使用全局默认目录</span></label>
+              <label class="field-label" for="rss-form-savedir">下载保存目录 <span class="field-note">留空使用全局默认目录</span></label>
               <input id="rss-form-savedir" v-model="rssForm.saveDir" :placeholder="config.saveDir || './downloads'" />
 
-              <div class="form-grid">
+              <div class="form-grid" style="margin-top: 12px">
                 <div>
-                  <label for="rss-form-referer">来源页 Referer <span class="field-note">可选</span></label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-referer">来源页 Referer <span class="field-note">可选</span></label>
                   <input id="rss-form-referer" v-model="rssForm.referer" type="url" placeholder="留空自动使用站点域名" />
                 </div>
                 <div>
-                  <label for="rss-form-ua">自定义 User-Agent <span class="field-note">可选</span></label>
+                  <label class="field-label" style="margin-top: 0" for="rss-form-ua">自定义 User-Agent <span class="field-note">可选</span></label>
                   <input id="rss-form-ua" v-model="rssForm.userAgent" placeholder="留空使用默认浏览器 UA" />
                 </div>
               </div>
 
-              <label for="rss-form-cookies">站点 Cookie <span class="field-note">仅向订阅源同域请求发送</span></label>
+              <label class="field-label" for="rss-form-cookies">站点 Cookie <span class="field-note">仅向订阅源同域请求发送</span></label>
               <textarea id="rss-form-cookies" v-model="rssForm.cookies" rows="2" class="mono" placeholder="session=...; token=..." spellcheck="false" />
 
-              <label class="check-field zen-nested-check">
+              <label class="check-field">
                 <input v-model="rssForm.autoScrape" type="checkbox" />
                 <span>下载合并完成后自动生成 Emby NFO 与海报<small>入队时精确绑定条目详情页地址，视频完成后直接精准刮削。</small></span>
               </label>
 
               <template v-if="rssForm.autoScrape">
-                <label for="rss-scrape-mode">NFO 整理方式</label>
+                <label class="field-label" for="rss-scrape-mode">NFO 整理方式</label>
                 <select id="rss-scrape-mode" v-model="rssForm.scrapeMode">
                   <option value="in-place">原地刮削（同名 .nfo + 封面）</option>
                   <option value="organize">按目录归档（独立影片目录）</option>
                 </select>
 
                 <template v-if="rssForm.scrapeMode === 'organize'">
-                  <label for="rss-scrape-outdir">归档输出目录</label>
+                  <label class="field-label" for="rss-scrape-outdir">归档输出目录</label>
                   <input id="rss-scrape-outdir" v-model="rssForm.scrapeOutputDir" placeholder="/app/downloads/emby" required />
-                  <div class="form-grid">
+                  <div class="form-grid" style="margin-top: 12px">
                     <div>
-                      <label for="rss-scrape-transfer">文件处理</label>
+                      <label class="field-label" style="margin-top: 0" for="rss-scrape-transfer">文件处理</label>
                       <select id="rss-scrape-transfer" v-model="rssForm.scrapeTransferMode">
                         <option value="move">移动文件</option>
                         <option value="hardlink">硬链接（同分区零拷贝）</option>
@@ -3494,7 +3435,7 @@ onBeforeUnmount(() => {
                       </select>
                     </div>
                     <div>
-                      <label for="rss-scrape-folder">目录结构</label>
+                      <label class="field-label" style="margin-top: 0" for="rss-scrape-folder">目录结构</label>
                       <select id="rss-scrape-folder" v-model="rssForm.scrapeFolderTemplate">
                         <option value="actor-title">演员 / 日期+片名 / 视频</option>
                         <option value="title">日期+片名 / 视频</option>
@@ -3503,14 +3444,14 @@ onBeforeUnmount(() => {
                   </div>
                 </template>
 
-                <label for="rss-scrape-crop">封面海报裁切（2:3 竖版 poster）</label>
+                <label class="field-label" for="rss-scrape-crop">封面海报裁切（2:3 竖版 poster）</label>
                 <select id="rss-scrape-crop" v-model="rssForm.scrapePosterCrop">
                   <option value="center">2:3 居中裁切海报（保留原横图）</option>
                   <option value="right">2:3 靠右裁切海报（保留原横图）</option>
                   <option value="none">不裁切（原横图共用）</option>
                 </select>
 
-                <label class="check-field zen-nested-check">
+                <label class="check-field">
                   <input v-model="rssForm.scrapeDownloadImages" type="checkbox" />
                   <span>自动下载封面与生成 2:3 竖版海报<small>自动携带上游 Referer 拉取封面图。</small></span>
                 </label>
@@ -3518,14 +3459,18 @@ onBeforeUnmount(() => {
             </template>
           </template>
 
+          <!-- Delete RSS Source Confirm -->
           <template v-else-if="rssDeleteSource">
-            <p class="dialog-intro">删除「{{ rssDeleteSource.name }}」会移除该订阅源及其全部缓存条目。</p>
+            <p style="margin: 0 0 8px">删除「{{ rssDeleteSource.name }}」会移除该订阅源及其全部缓存条目。</p>
             <p class="field-help">已加入下载队列的任务和本地已下载视频文件不会被删除。</p>
           </template>
 
+          <!-- Remove Tasks Confirm -->
           <template v-else-if="removeTasks.length">
-            <p class="dialog-intro">{{ removeTasks.length === 1 ? name(removeTasks[0]) : `将移除所选的 ${removeTasks.length} 个任务，正在运行的任务会先停止。` }}</p>
-            <ul v-if="removeTasks.length > 1" class="removal-list"><li v-for="task in removeTasks" :key="task.url">{{ name(task) }}</li></ul>
+            <p style="margin: 0 0 8px">{{ removeTasks.length === 1 ? name(removeTasks[0]) : `将移除所选的 ${removeTasks.length} 个任务，正在运行的任务会先停止。` }}</p>
+            <ul v-if="removeTasks.length > 1" class="sd-removal-list">
+              <li v-for="task in removeTasks" :key="task.url">{{ name(task) }}</li>
+            </ul>
             <label class="check-field"><input v-model="removeCache" type="checkbox" /><span>同时清理已下载的分片缓存</span></label>
             <label v-if="removeTasks.some(task => task.localVideo)" class="check-field"><input v-model="removeFile" type="checkbox" /><span>同时删除服务器上的成品文件<small>勾选后文件无法恢复。</small></span></label>
             <p class="field-help">未勾选的文件会保留在服务器上。</p>
@@ -3534,16 +3479,21 @@ onBeforeUnmount(() => {
           <p v-if="modalError" class="form-error" role="alert">{{ modalError }}</p>
         </div>
 
-        <div v-if="detailsUrl" class="dialog-footer detail-footer">
-          <span v-if="detailsTask && !isFile(detailsTask) && !detailsTask.browserCapture" class="detail-live"><i />每秒自动更新</span>
-          <button v-if="detailsTask?.status === 'error' && segmentCounts.error" type="button" class="button primary" :disabled="pending.has(detailsTask.url)" @click="action(detailsTask, 'retry-failed')"><AppIcon name="retry" :size="16" />仅重试失败分片 ({{ segmentCounts.error }})</button>
-          <button type="button" class="button secondary" @click="closeModal">关闭</button>
+        <div v-if="detailsUrl" class="sd-dialog-foot split">
+          <span v-if="detailsTask && !isFile(detailsTask) && !detailsTask.browserCapture" class="sd-live-indicator"><i />每秒自动更新</span>
+          <span v-else />
+          <div class="sd-toolbar-right">
+            <button type="button" class="btn btn-secondary" @click="closeModal">关闭</button>
+            <button v-if="detailsTask?.status === 'error' && segmentCounts.error" type="button" class="btn btn-primary" :disabled="pending.has(detailsTask.url)" @click="action(detailsTask, 'retry-failed')">
+              <AppIcon name="retry" :size="15" /><span>仅重试失败分片 ({{ segmentCounts.error }})</span>
+            </button>
+          </div>
         </div>
-        <div v-else class="dialog-footer">
-          <button v-if="!loginOpen" type="button" class="button secondary" :disabled="modalBusy" @click="closeModal">取消</button>
-          <button type="submit" class="button" :class="removeTasks.length || rssDeleteSource ? 'danger' : 'primary'" :disabled="modalBusy || extractBusy || (newDownloadOpen && (connection !== 'online' || (entryMode === 'extract' && !selectedExtracted.length)))">
+        <div v-else class="sd-dialog-foot">
+          <button v-if="!loginOpen" type="button" class="btn btn-secondary" :disabled="modalBusy" @click="closeModal">取消</button>
+          <button type="submit" class="btn" :class="removeTasks.length || rssDeleteSource ? 'btn-danger' : 'btn-primary'" :disabled="modalBusy || extractBusy || (newDownloadOpen && (connection !== 'online' || (entryMode === 'extract' && !selectedExtracted.length)))">
             <span v-if="modalBusy" class="spinner" />
-            {{ modalBusy ? '请稍候…' : loginOpen ? '连接服务' : newDownloadOpen ? (entryMode === 'extract' ? `下载所选 (${selectedExtracted.length})` : lines.length > 1 ? `添加 ${lines.length} 个下载` : '开始下载') : editTask ? '保存并继续' : rssEditorOpen ? (rssEditingSource ? '保存修改' : '添加订阅源') : rssDeleteSource ? '确认删除' : '确认移除' }}
+            <span>{{ modalBusy ? '请稍候…' : loginOpen ? '连接服务' : newDownloadOpen ? (entryMode === 'extract' ? `下载所选 (${selectedExtracted.length})` : lines.length > 1 ? `添加 ${lines.length} 个下载` : '开始下载') : editTask ? '保存并继续' : rssEditorOpen ? (rssEditingSource ? '保存修改' : '添加订阅源') : rssDeleteSource ? '确认删除' : '确认移除' }}</span>
           </button>
         </div>
       </form>
