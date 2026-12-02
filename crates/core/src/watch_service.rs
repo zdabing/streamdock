@@ -1,15 +1,19 @@
 use crate::contract::{
-    RssActionErrorItem, RssFeedItem, RssItemStatus, RssSource, TaskStatus, WatchActionResult,
-    WatchAuditItem, WatchAuditResult, WatchAuditStatus, WatchAuthorCandidate, WatchKind,
-    WatchMatchLogic, WatchMode, WatchSubscription, WatchSubscriptionInput,
+    RssActionErrorItem, RssFeedItem, RssItemStatus, RssSource, ScrapeSourceType, TaskStatus,
+    WatchActionResult, WatchAuditItem, WatchAuditResult, WatchAuditStatus, WatchAuthorCandidate,
+    WatchIndexSyncResult, WatchKind, WatchMatchLogic, WatchMode, WatchSubscription,
+    WatchSubscriptionInput,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::rss_filter::{RssFilterRule, RssFilterVerdict, compile_rss_filter, evaluate_rss_filter};
+use crate::rss_parser::{decode_xml_entities, parse_pub_date};
 use crate::rss_service::{EnqueueOutcome, RssSubscriptionService};
+use crate::scraper::detail::{extract_actors_from_text, extract_path_id};
 use crate::scraper::matcher::{
-    IndexedCatalogItem, extract_studio_codes, normalize_match_text, score_pair,
+    IndexedCatalogItem, NormalizedMatchText, extract_studio_codes, load_rss_catalog,
+    normalize_match_text, resolve_wordpress_api_url, score_pair, search_wordpress_posts_paged,
 };
-use crate::store::{EnvConfigDefaults, Store};
+use crate::store::{EnvConfigDefaults, LocalMediaRecord, Store};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +31,20 @@ fn now_ms() -> i64 {
 
 fn norm_text(raw: &str) -> String {
     raw.nfkc().collect::<String>().trim().to_lowercase()
+}
+
+pub fn normalize_url_fingerprint(raw: &str) -> String {
+    let decoded = decode_xml_entities(raw);
+    let mut s = decoded.trim().to_lowercase();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("www.") {
+        s = rest.to_string();
+    }
+    s.trim_end_matches('/').to_string()
 }
 
 fn clean_terms(raw: Vec<String>) -> Vec<String> {
@@ -107,29 +125,89 @@ pub fn item_matches_watch(sub: &WatchSubscription, item: &RssFeedItem) -> bool {
     true
 }
 
-pub fn search_authors(
+struct AuthorAgg {
+    display: String,
+    count: usize,
+    source_ids: HashSet<String>,
+    source_names: HashMap<String, String>,
+    latest_pub_date: i64,
+    sample_titles: Vec<String>,
+}
+
+fn push_author_candidate(
+    map: &mut HashMap<String, AuthorAgg>,
+    display: &str,
+    source_id: &str,
+    source_name: &str,
+    pub_date: i64,
+    title: &str,
+    count_override: Option<usize>,
+) {
+    let key = norm_text(display);
+    if key.chars().count() < 2 {
+        return;
+    }
+    let entry = map.entry(key).or_insert_with(|| AuthorAgg {
+        display: display.trim().to_string(),
+        count: 0,
+        source_ids: HashSet::new(),
+        source_names: HashMap::new(),
+        latest_pub_date: 0,
+        sample_titles: Vec::new(),
+    });
+    if let Some(ov) = count_override {
+        entry.count = entry.count.max(ov);
+    } else {
+        entry.count += 1;
+    }
+    entry.source_ids.insert(source_id.to_string());
+    entry
+        .source_names
+        .insert(source_id.to_string(), source_name.to_string());
+    if pub_date > entry.latest_pub_date {
+        entry.latest_pub_date = pub_date;
+    }
+    if entry.sample_titles.len() < 3
+        && !title.is_empty()
+        && !entry.sample_titles.contains(&title.to_string())
+    {
+        entry.sample_titles.push(title.to_string());
+    }
+}
+
+pub async fn search_authors_async(
     store: &Store,
     sources: &[RssSource],
     query: &str,
     limit: usize,
+    cancel: CancellationToken,
 ) -> CoreResult<Vec<WatchAuthorCandidate>> {
-    let q = norm_text(query);
+    let q_trimmed = query.trim();
+    let q = norm_text(q_trimmed);
     let source_names: HashMap<String, String> = sources
         .iter()
         .map(|s| (s.id.clone(), s.name.clone()))
         .collect();
-    let items = store.load_all_rss_items(&[])?;
 
-    struct Agg {
-        display: String,
-        count: usize,
-        source_ids: HashSet<String>,
-        latest_pub_date: i64,
-        sample_titles: Vec<String>,
-    }
+    let (rss_items, scrape_cfg) = {
+        let items = store.load_all_rss_items(&[])?;
+        let server_cfg = store.load_server_config(&EnvConfigDefaults::default()).ok();
+        let fallback_dir = server_cfg
+            .as_ref()
+            .map(|c| c.save_dir.as_str())
+            .unwrap_or("./downloads");
+        let sc = store.load_scrape_config(fallback_dir).ok();
+        (items, sc)
+    };
 
-    let mut map: HashMap<String, Agg> = HashMap::new();
-    for item in items {
+    let mut map: HashMap<String, AuthorAgg> = HashMap::new();
+
+    // 1. SQLite RSS cached items (authors, tags, and title match fallback)
+    for item in &rss_items {
+        let sname = source_names
+            .get(&item.source_id)
+            .cloned()
+            .unwrap_or_else(|| item.source_id.clone());
         let mut names: Vec<String> = Vec::new();
         let mut local_seen = HashSet::new();
         for a in &item.authors {
@@ -147,25 +225,192 @@ pub fn search_authors(
             }
         }
 
+        let mut hit_q_via_named = false;
         for name in names {
             let key = norm_text(&name);
             if !q.is_empty() && !key.contains(&q) {
                 continue;
             }
-            let entry = map.entry(key).or_insert_with(|| Agg {
-                display: name.clone(),
-                count: 0,
-                source_ids: HashSet::new(),
-                latest_pub_date: 0,
-                sample_titles: Vec::new(),
-            });
-            entry.count += 1;
-            entry.source_ids.insert(item.source_id.clone());
-            if item.pub_date > entry.latest_pub_date {
-                entry.latest_pub_date = item.pub_date;
+            if !q.is_empty() {
+                hit_q_via_named = true;
             }
-            if entry.sample_titles.len() < 3 && !entry.sample_titles.contains(&item.title) {
-                entry.sample_titles.push(item.title.clone());
+            push_author_candidate(
+                &mut map,
+                &name,
+                &item.source_id,
+                &sname,
+                item.pub_date,
+                &item.title,
+                None,
+            );
+        }
+
+        if !q.is_empty() && !hit_q_via_named && norm_text(&item.title).contains(&q) {
+            push_author_candidate(
+                &mut map,
+                q_trimmed,
+                &item.source_id,
+                &sname,
+                item.pub_date,
+                &item.title,
+                None,
+            );
+        }
+    }
+
+    // 2. Scrape data sources (RSS catalogs + WordPress REST API)
+    if let Some(sc) = scrape_cfg {
+        let covered_rss_urls: HashSet<String> = sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| normalize_url_fingerprint(&s.url))
+            .collect();
+
+        for src in sc.sources {
+            if cancel.is_cancelled() || !src.enabled || src.url.trim().is_empty() {
+                continue;
+            }
+            let src_label = if src.name.trim().is_empty() {
+                src.url.clone()
+            } else {
+                src.name.clone()
+            };
+            match src.source_type {
+                ScrapeSourceType::Rss => {
+                    if covered_rss_urls.contains(&normalize_url_fingerprint(&src.url)) {
+                        continue;
+                    }
+                    if let Ok(catalog) =
+                        load_rss_catalog(&src.url, Some(store.cache_dir()), false, &cancel).await
+                    {
+                        for it in &catalog.items {
+                            let actors = extract_actors_from_text(&it.title);
+                            let mut hit_named = false;
+                            for actor in actors {
+                                if q.is_empty() || norm_text(&actor).contains(&q) {
+                                    hit_named = true;
+                                    push_author_candidate(
+                                        &mut map,
+                                        &actor,
+                                        &src.id,
+                                        &src_label,
+                                        parse_pub_date(&it.pub_date),
+                                        &it.title,
+                                        None,
+                                    );
+                                }
+                            }
+                            if !q.is_empty() && !hit_named {
+                                for tag in &it.tags {
+                                    if norm_text(tag).contains(&q) {
+                                        hit_named = true;
+                                        push_author_candidate(
+                                            &mut map,
+                                            tag,
+                                            &src.id,
+                                            &src_label,
+                                            parse_pub_date(&it.pub_date),
+                                            &it.title,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            if !q.is_empty() && !hit_named && norm_text(&it.title).contains(&q) {
+                                push_author_candidate(
+                                    &mut map,
+                                    q_trimmed,
+                                    &src.id,
+                                    &src_label,
+                                    parse_pub_date(&it.pub_date),
+                                    &it.title,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                ScrapeSourceType::Wordpress => {
+                    if q.is_empty() {
+                        continue;
+                    }
+                    if let Ok(api_url) = resolve_wordpress_api_url(&src.url) {
+                        if let Ok((posts, wp_total)) = search_wordpress_posts_paged(
+                            &api_url,
+                            q_trimmed,
+                            src.referer.as_deref(),
+                            50,
+                            1,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            let mut any_named_hit = false;
+                            for p in &posts {
+                                let pub_ts = parse_pub_date(&p.pub_date);
+                                for actor in &p.actors {
+                                    if norm_text(actor).contains(&q) {
+                                        any_named_hit = true;
+                                        push_author_candidate(
+                                            &mut map, actor, &src.id, &src_label, pub_ts, &p.title,
+                                            None,
+                                        );
+                                    }
+                                }
+                                for tag in &p.tags {
+                                    if norm_text(tag).contains(&q) {
+                                        any_named_hit = true;
+                                        push_author_candidate(
+                                            &mut map, tag, &src.id, &src_label, pub_ts, &p.title,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            if !posts.is_empty() && !any_named_hit {
+                                let total_hint = wp_total.unwrap_or(posts.len());
+                                for p in &posts {
+                                    push_author_candidate(
+                                        &mut map,
+                                        q_trimmed,
+                                        &src.id,
+                                        &src_label,
+                                        parse_pub_date(&p.pub_date),
+                                        &p.title,
+                                        Some(total_hint),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Read local Emby NFO actors from SQLite local_media_index (zero-scan after init)
+    {
+        let q_clone = q.clone();
+        let store_c = store.clone();
+        let sources_c = sources.to_vec();
+        let (local_entries, _) = tokio::task::spawn_blocking(move || {
+            load_or_init_local_entries(&store_c, &sources_c, &[])
+        })
+        .await
+        .unwrap_or_default();
+        for lf in local_entries {
+            for actor in lf.nfo_actors {
+                if q_clone.is_empty() || norm_text(&actor).contains(&q_clone) {
+                    push_author_candidate(
+                        &mut map,
+                        &actor,
+                        "local-library",
+                        "本地媒体库",
+                        0,
+                        &lf.title_hint,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -177,7 +422,12 @@ pub fn search_authors(
             sids.sort();
             let snames = sids
                 .iter()
-                .map(|id| source_names.get(id).cloned().unwrap_or_else(|| id.clone()))
+                .map(|id| {
+                    agg.source_names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.clone())
+                })
                 .collect();
             WatchAuthorCandidate {
                 name: agg.display,
@@ -357,12 +607,22 @@ pub fn update_subscription(
     Ok(sub)
 }
 
+#[derive(Debug, Default)]
+struct NfoFingerprint {
+    titles: Vec<String>,
+    ids: Vec<String>,
+    actors: Vec<String>,
+}
+
 #[derive(Debug)]
 struct LocalVideoEntry {
     path: String,
-    norm_filename: crate::scraper::matcher::NormalizedMatchText,
-    nfo_title_norm: Option<crate::scraper::matcher::NormalizedMatchText>,
+    title_hint: String,
+    norm_filename: NormalizedMatchText,
+    norm_parent_folder: Option<NormalizedMatchText>,
+    nfo_title_norms: Vec<NormalizedMatchText>,
     nfo_ids: Vec<String>,
+    nfo_actors: Vec<String>,
     codes: Vec<String>,
 }
 
@@ -376,101 +636,454 @@ fn is_video_ext(path: &Path) -> bool {
     )
 }
 
-fn parse_nfo_fingerprints(nfo_path: &Path) -> (Option<String>, Vec<String>) {
-    static TITLE_RX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)<title>([\s\S]*?)</title>").unwrap());
-    static ID_RX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?is)<(?:uniqueid|website|source)\b[^>]*>([\s\S]*?)</(?:uniqueid|website|source)>",
-        )
-        .unwrap()
-    });
-    let Ok(content) = std::fs::read_to_string(nfo_path) else {
-        return (None, Vec::new());
-    };
-    let title = TITLE_RX
-        .captures(&content)
-        .map(|c| c[1].trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut ids = Vec::new();
-    for cap in ID_RX.captures_iter(&content) {
-        let val = cap[1].trim();
-        if !val.is_empty() {
-            ids.push(val.to_lowercase());
+fn collect_local_scan_dirs(
+    store: &Store,
+    sources: &[RssSource],
+    custom_dirs: &[String],
+) -> Vec<String> {
+    let mut raw_list: Vec<String> = Vec::new();
+    if !custom_dirs.is_empty() {
+        raw_list.extend(custom_dirs.iter().cloned());
+    } else {
+        let server_cfg = store.load_server_config(&EnvConfigDefaults::default()).ok();
+        let fallback_dir = server_cfg
+            .as_ref()
+            .map(|c| c.save_dir.as_str())
+            .unwrap_or("./downloads");
+        if let Ok(sc) = store.load_scrape_config(fallback_dir) {
+            if !sc.output_dir.trim().is_empty() {
+                raw_list.push(sc.output_dir);
+            }
+            raw_list.extend(sc.scan_dirs);
+        }
+        if let Some(cfg) = server_cfg {
+            if !cfg.save_dir.trim().is_empty() {
+                raw_list.push(cfg.save_dir);
+            }
+        }
+        for s in sources {
+            if !s.scrape_output_dir.trim().is_empty() {
+                raw_list.push(s.scrape_output_dir.clone());
+            }
+            if !s.save_dir.trim().is_empty() {
+                raw_list.push(s.save_dir.clone());
+            }
         }
     }
-    (title, ids)
-}
 
-fn scan_local_inventory(dirs: &[String]) -> Vec<LocalVideoEntry> {
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let mut seen_paths = HashSet::new();
-    let mut stack: Vec<PathBuf> = dirs
-        .iter()
-        .map(|d| PathBuf::from(d.trim()))
-        .filter(|p| p.exists())
-        .collect();
-
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for raw in raw_list {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             continue;
+        }
+        let abs = crate::format_options::absolutize(Path::new(trimmed));
+        if !abs.is_dir() {
+            continue;
+        }
+        let s = abs.to_string_lossy().to_string();
+        let key = if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.clone()
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "@eaDir" || name == "#recycle" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !is_video_ext(&path) {
-                continue;
-            }
-            let full = path.to_string_lossy().to_string();
-            if !seen_paths.insert(full.clone()) {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| name.clone());
-            let nfo_path = path.with_extension("nfo");
-            let (nfo_title, nfo_ids) = if nfo_path.exists() {
-                parse_nfo_fingerprints(&nfo_path)
-            } else {
-                (None, Vec::new())
-            };
-            let codes: Vec<String> = extract_studio_codes(&stem)
-                .into_iter()
-                .map(|c| c.code)
-                .collect();
-            out.push(LocalVideoEntry {
-                path: full,
-                norm_filename: normalize_match_text(&stem),
-                nfo_title_norm: nfo_title.as_deref().map(normalize_match_text),
-                nfo_ids,
-                codes,
-            });
-            if out.len() >= 20_000 {
-                return out;
-            }
+        if seen.insert(key) {
+            out.push(s);
         }
     }
     out
 }
 
-pub fn audit_subscription(
+fn parse_nfo_fingerprints(nfo_path: &Path) -> NfoFingerprint {
+    static TITLE_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<(?:title|originaltitle)>([\s\S]*?)</(?:title|originaltitle)>").unwrap()
+    });
+    static ID_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<(?:uniqueid|website|source|num)\b[^>]*>([\s\S]*?)</(?:uniqueid|website|source|num)>")
+            .unwrap()
+    });
+    static ACTOR_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<actor>\s*<name>([\s\S]*?)</name>").unwrap());
+
+    let Ok(content) = std::fs::read_to_string(nfo_path) else {
+        return NfoFingerprint::default();
+    };
+
+    let mut fp = NfoFingerprint::default();
+    let mut seen_titles = HashSet::new();
+    for cap in TITLE_RX.captures_iter(&content) {
+        let val = decode_xml_entities(&cap[1]).trim().to_string();
+        if !val.is_empty() && seen_titles.insert(val.to_lowercase()) {
+            fp.titles.push(val);
+        }
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut push_id = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen_ids.insert(trimmed.to_string()) {
+            fp.ids.push(trimmed.to_string());
+        }
+    };
+    for cap in ID_RX.captures_iter(&content) {
+        let decoded = decode_xml_entities(&cap[1]).trim().to_string();
+        if decoded.is_empty() {
+            continue;
+        }
+        push_id(&decoded.to_lowercase());
+        let url_fp = normalize_url_fingerprint(&decoded);
+        push_id(&url_fp);
+        if decoded.starts_with("http://") || decoded.starts_with("https://") {
+            let pid = extract_path_id(&decoded).to_lowercase();
+            if pid.chars().count() >= 3 {
+                push_id(&pid);
+            }
+        }
+    }
+
+    let mut seen_actors = HashSet::new();
+    for cap in ACTOR_RX.captures_iter(&content) {
+        let actor = decode_xml_entities(&cap[1]).trim().to_string();
+        if !actor.is_empty() && seen_actors.insert(norm_text(&actor)) {
+            fp.actors.push(actor);
+        }
+    }
+
+    fp
+}
+
+fn path_key(raw: &str) -> String {
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn combined_nfo_mtime_ms(video_path: &Path) -> i64 {
+    let sidecar = video_path.with_extension("nfo");
+    let movie = video_path.parent().map(|p| p.join("movie.nfo"));
+    let m1 = if sidecar.is_file() {
+        file_mtime_ms(&sidecar)
+    } else {
+        0
+    };
+    let m2 = movie
+        .as_ref()
+        .filter(|p| p.is_file())
+        .map(|p| file_mtime_ms(p))
+        .unwrap_or(0);
+    m1.max(m2)
+}
+
+fn build_local_media_record(
+    path: &Path,
+    root_dir: &str,
+    root_keys: &HashSet<String>,
+    now: i64,
+) -> Option<LocalMediaRecord> {
+    if !path.is_file() || !is_video_ext(path) {
+        return None;
+    }
+    let abs_path = crate::format_options::absolutize(path);
+    let full = abs_path.to_string_lossy().to_string();
+    let name = abs_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = abs_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(name);
+
+    let parent_folder = abs_path
+        .parent()
+        .and_then(|parent| {
+            let ps = parent.to_string_lossy().to_string();
+            if root_keys.contains(&path_key(&ps)) {
+                None
+            } else {
+                parent.file_name().map(|n| n.to_string_lossy().to_string())
+            }
+        })
+        .unwrap_or_default();
+
+    let mut nfo_titles: Vec<String> = Vec::new();
+    let mut nfo_ids: Vec<String> = Vec::new();
+    let mut nfo_actors: Vec<String> = Vec::new();
+    let sidecar_nfo = abs_path.with_extension("nfo");
+    let movie_nfo = abs_path.parent().map(|p| p.join("movie.nfo"));
+    for candidate_nfo in [Some(sidecar_nfo), movie_nfo].into_iter().flatten() {
+        if candidate_nfo.is_file() {
+            let fp = parse_nfo_fingerprints(&candidate_nfo);
+            nfo_titles.extend(fp.titles);
+            nfo_ids.extend(fp.ids);
+            nfo_actors.extend(fp.actors);
+        }
+    }
+
+    let mut code_set = HashSet::new();
+    let mut codes = Vec::new();
+    for c in extract_studio_codes(&stem) {
+        if code_set.insert(c.code.clone()) {
+            codes.push(c.code);
+        }
+    }
+    if !parent_folder.is_empty() {
+        for c in extract_studio_codes(&parent_folder) {
+            if code_set.insert(c.code.clone()) {
+                codes.push(c.code);
+            }
+        }
+    }
+    for t in &nfo_titles {
+        for c in extract_studio_codes(t) {
+            if code_set.insert(c.code.clone()) {
+                codes.push(c.code);
+            }
+        }
+    }
+
+    Some(LocalMediaRecord {
+        path: full,
+        root_dir: root_dir.to_string(),
+        stem,
+        parent_folder,
+        file_mtime: file_mtime_ms(&abs_path),
+        nfo_mtime: combined_nfo_mtime_ms(&abs_path),
+        nfo_titles,
+        nfo_ids,
+        nfo_actors,
+        codes,
+        indexed_at: now,
+    })
+}
+
+fn record_to_entry(rec: LocalMediaRecord) -> LocalVideoEntry {
+    let title_hint = rec
+        .nfo_titles
+        .first()
+        .cloned()
+        .unwrap_or_else(|| rec.stem.clone());
+    let nfo_title_norms = rec
+        .nfo_titles
+        .iter()
+        .map(|t| normalize_match_text(t))
+        .collect();
+    let norm_parent_folder =
+        (!rec.parent_folder.is_empty()).then(|| normalize_match_text(&rec.parent_folder));
+    LocalVideoEntry {
+        path: rec.path,
+        title_hint,
+        norm_filename: normalize_match_text(&rec.stem),
+        norm_parent_folder,
+        nfo_title_norms,
+        nfo_ids: rec.nfo_ids,
+        nfo_actors: rec.nfo_actors,
+        codes: rec.codes,
+    }
+}
+
+pub fn index_single_local_video(store: &Store, video_path: &str) -> CoreResult<bool> {
+    let trimmed = video_path.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let abs = crate::format_options::absolutize(Path::new(trimmed));
+    let root_dir = abs
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let root_keys = HashSet::new();
+    let Some(rec) = build_local_media_record(&abs, &root_dir, &root_keys, now_ms()) else {
+        return Ok(false);
+    };
+    store.upsert_local_media(&rec)?;
+    Ok(true)
+}
+
+pub fn remove_local_media_path(store: &Store, video_path: &str) {
+    let trimmed = video_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = store.delete_local_media_path(trimmed);
+    let abs = crate::format_options::absolutize(Path::new(trimmed));
+    let abs_str = abs.to_string_lossy().to_string();
+    if abs_str != trimmed {
+        let _ = store.delete_local_media_path(&abs_str);
+    }
+}
+
+pub fn sync_local_media_index(
+    store: &Store,
+    sources: &[RssSource],
+    custom_dirs: &[String],
+) -> CoreResult<WatchIndexSyncResult> {
+    let dirs = collect_local_scan_dirs(store, sources, custom_dirs);
+    let existing = store.list_local_media()?;
+    let mut existing_by_key: HashMap<String, LocalMediaRecord> = existing
+        .into_iter()
+        .map(|r| (path_key(&r.path), r))
+        .collect();
+
+    let root_keys: HashSet<String> = dirs.iter().map(|d| path_key(d)).collect();
+    let now = now_ms();
+
+    let mut seen_keys = HashSet::new();
+    let mut to_upsert: Vec<LocalMediaRecord> = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+    let mut total_scanned = 0usize;
+
+    for root_dir in &dirs {
+        let mut stack = vec![PathBuf::from(root_dir)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "@eaDir" || name == "#recycle" {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !is_video_ext(&path) {
+                    continue;
+                }
+                let abs_path = crate::format_options::absolutize(&path);
+                let full = abs_path.to_string_lossy().to_string();
+                let key = path_key(&full);
+                if !seen_keys.insert(key.clone()) {
+                    continue;
+                }
+                total_scanned += 1;
+
+                let cur_file_mtime = file_mtime_ms(&abs_path);
+                let cur_nfo_mtime = combined_nfo_mtime_ms(&abs_path);
+                if let Some(prev) = existing_by_key.remove(&key) {
+                    if prev.file_mtime == cur_file_mtime
+                        && prev.nfo_mtime == cur_nfo_mtime
+                        && prev.root_dir == *root_dir
+                    {
+                        unchanged += 1;
+                        continue;
+                    }
+                    if let Some(rec) =
+                        build_local_media_record(&abs_path, root_dir, &root_keys, now)
+                    {
+                        to_upsert.push(rec);
+                        updated += 1;
+                    }
+                } else if let Some(rec) =
+                    build_local_media_record(&abs_path, root_dir, &root_keys, now)
+                {
+                    to_upsert.push(rec);
+                    added += 1;
+                }
+
+                if total_scanned >= 30_000 {
+                    break;
+                }
+            }
+            if total_scanned >= 30_000 {
+                break;
+            }
+        }
+    }
+
+    // Delete stale entries under scanned roots (or all missing entries on full sync)
+    let mut to_delete = Vec::new();
+    for leftover in existing_by_key.into_values() {
+        let in_scanned_root = root_keys.contains(&path_key(&leftover.root_dir))
+            || dirs
+                .iter()
+                .any(|d| path_key(&leftover.path).starts_with(&path_key(d)));
+        if custom_dirs.is_empty() || in_scanned_root {
+            if !Path::new(&leftover.path).is_file() || in_scanned_root {
+                to_delete.push(leftover.path);
+            }
+        }
+    }
+    let removed = to_delete.len();
+
+    store.upsert_local_media_batch(&to_upsert)?;
+    store.delete_local_media_paths(&to_delete)?;
+
+    let total_videos = store.count_local_media()?;
+    Ok(WatchIndexSyncResult {
+        scanned_dirs: dirs,
+        total_videos,
+        added,
+        updated,
+        removed,
+        unchanged,
+        synced_at: now,
+    })
+}
+
+fn load_or_init_local_entries(
+    store: &Store,
+    sources: &[RssSource],
+    custom_dirs: &[String],
+) -> (Vec<LocalVideoEntry>, Vec<String>) {
+    let dirs = collect_local_scan_dirs(store, sources, custom_dirs);
+    let mut records = store.list_local_media().unwrap_or_default();
+
+    if custom_dirs.is_empty() {
+        if records.is_empty() && !dirs.is_empty() {
+            let _ = sync_local_media_index(store, sources, &[]);
+            records = store.list_local_media().unwrap_or_default();
+        }
+        let entries = records.into_iter().map(record_to_entry).collect();
+        return (entries, dirs);
+    }
+
+    let dir_keys: Vec<String> = dirs.iter().map(|d| path_key(d)).collect();
+    let matches_custom = |r: &LocalMediaRecord| {
+        let pk = path_key(&r.path);
+        dir_keys.iter().any(|dk| pk.starts_with(dk))
+    };
+    let mut filtered: Vec<LocalMediaRecord> = records.into_iter().filter(matches_custom).collect();
+    if filtered.is_empty() && !dirs.is_empty() {
+        let _ = sync_local_media_index(store, sources, custom_dirs);
+        filtered = store
+            .list_local_media()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(matches_custom)
+            .collect();
+    }
+    let entries = filtered.into_iter().map(record_to_entry).collect();
+    (entries, dirs)
+}
+
+pub async fn audit_subscription_async(
     store: &Store,
     sources: &[RssSource],
     subscription_id: &str,
+    cancel: CancellationToken,
 ) -> CoreResult<WatchAuditResult> {
     let mut sub = store
         .get_watch_subscription(subscription_id.trim())?
         .ok_or_else(|| CoreError::msg("追更订阅不存在"))?;
 
-    let source_names: HashMap<String, String> = sources
+    let mut source_names: HashMap<String, String> = sources
         .iter()
         .map(|s| (s.id.clone(), s.name.clone()))
         .collect();
@@ -484,38 +1097,155 @@ pub fn audit_subscription(
         sub.source_ids.clone()
     };
 
-    let all_items = store.load_all_rss_items(&effective_source_ids)?;
-    let overrides = store.list_watch_overrides(&sub.id)?;
-    let tasks: HashMap<String, crate::contract::TaskItem> = store
-        .load_tasks_ordered()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| (t.url.clone(), t))
-        .collect();
-
-    let scan_dirs: Vec<String> = if !sub.scan_dirs.is_empty() {
-        sub.scan_dirs.clone()
-    } else {
+    let (rss_items, overrides, tasks, scrape_cfg) = {
+        let items = store.load_all_rss_items(&effective_source_ids)?;
+        let ov = store.list_watch_overrides(&sub.id)?;
+        let t_map: HashMap<String, crate::contract::TaskItem> = store
+            .load_tasks_ordered()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.url.clone(), t))
+            .collect();
         let server_cfg = store.load_server_config(&EnvConfigDefaults::default()).ok();
         let fallback_dir = server_cfg
             .as_ref()
             .map(|c| c.save_dir.as_str())
             .unwrap_or("./downloads");
-        let mut dirs = store
-            .load_scrape_config(fallback_dir)
-            .ok()
-            .map(|c| c.scan_dirs)
-            .unwrap_or_default();
-        if let Some(cfg) = server_cfg {
-            if !cfg.save_dir.trim().is_empty() && !dirs.iter().any(|d| d == &cfg.save_dir) {
-                dirs.push(cfg.save_dir);
+        let sc = store.load_scrape_config(fallback_dir).ok();
+        (items, ov, t_map, sc)
+    };
+
+    let mut upstream_sources: Vec<String> = Vec::new();
+    let mut seen_source_labels = HashSet::new();
+    let mut push_upstream_label = |label: &str| {
+        let clean = label.trim();
+        if !clean.is_empty() && seen_source_labels.insert(clean.to_string()) {
+            upstream_sources.push(clean.to_string());
+        }
+    };
+    for sid in &effective_source_ids {
+        if let Some(n) = source_names.get(sid) {
+            push_upstream_label(n);
+        }
+    }
+
+    let mut all_items = rss_items;
+    let covered_rss_urls: HashSet<String> = sources
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| normalize_url_fingerprint(&s.url))
+        .collect();
+
+    // Also pull from enabled scrape data sources (RSS catalogs + WordPress search)
+    if let Some(sc) = scrape_cfg {
+        for src in sc.sources {
+            if cancel.is_cancelled() || !src.enabled || src.url.trim().is_empty() {
+                continue;
+            }
+            if !sub.source_ids.is_empty() && !sub.source_ids.iter().any(|id| id == &src.id) {
+                continue;
+            }
+            let src_label = if src.name.trim().is_empty() {
+                src.url.clone()
+            } else {
+                src.name.clone()
+            };
+            source_names
+                .entry(src.id.clone())
+                .or_insert_with(|| src_label.clone());
+
+            match src.source_type {
+                ScrapeSourceType::Rss => {
+                    if covered_rss_urls.contains(&normalize_url_fingerprint(&src.url)) {
+                        continue;
+                    }
+                    if let Ok(catalog) =
+                        load_rss_catalog(&src.url, Some(store.cache_dir()), false, &cancel).await
+                    {
+                        push_upstream_label(&src_label);
+                        for raw in &catalog.items {
+                            let authors = extract_actors_from_text(&raw.title);
+                            all_items.push(RssFeedItem {
+                                source_id: src.id.clone(),
+                                guid: raw.guid.clone(),
+                                title: raw.title.clone(),
+                                link: raw.page_url.clone(),
+                                enclosure_url: String::new(),
+                                enclosure_length: 0,
+                                pub_date: parse_pub_date(&raw.pub_date),
+                                pub_date_text: raw.pub_date.clone(),
+                                tags: raw.tags.clone(),
+                                authors,
+                                fetched_at: 0,
+                                status: RssItemStatus::New,
+                                task_url: String::new(),
+                                episode_key: String::new(),
+                                reason: Default::default(),
+                            });
+                        }
+                    }
+                }
+                ScrapeSourceType::Wordpress => {
+                    if let Ok(api_url) = resolve_wordpress_api_url(&src.url) {
+                        let mut wp_queried_ok = false;
+                        for term in sub.terms.iter().take(5) {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if let Ok((posts, _)) = search_wordpress_posts_paged(
+                                &api_url,
+                                term,
+                                src.referer.as_deref(),
+                                100,
+                                5,
+                                &cancel,
+                            )
+                            .await
+                            {
+                                wp_queried_ok = true;
+                                for post in posts {
+                                    all_items.push(RssFeedItem {
+                                        source_id: src.id.clone(),
+                                        guid: post.guid,
+                                        title: post.title,
+                                        link: post.page_url,
+                                        enclosure_url: String::new(),
+                                        enclosure_length: 0,
+                                        pub_date: parse_pub_date(&post.pub_date),
+                                        pub_date_text: post.pub_date,
+                                        tags: post.tags,
+                                        authors: post.actors,
+                                        fetched_at: 0,
+                                        status: RssItemStatus::New,
+                                        task_url: String::new(),
+                                        episode_key: String::new(),
+                                        reason: Default::default(),
+                                    });
+                                }
+                            }
+                        }
+                        if wp_queried_ok {
+                            push_upstream_label(&src_label);
+                        }
+                    }
+                }
             }
         }
-        dirs
-    };
-    let local_files = scan_local_inventory(&scan_dirs);
+    }
 
-    // Build quick lookup maps for tasks and NFO fingerprints
+    let (local_files, scan_dirs) = {
+        let store_c = store.clone();
+        let sources_c = sources.to_vec();
+        let custom_c = sub.scan_dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            load_or_init_local_entries(&store_c, &sources_c, &custom_c)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let local_video_count = local_files.len();
+
+    // Build quick lookup maps for NFO fingerprints & studio codes
     let mut nfo_id_to_path: HashMap<String, String> = HashMap::new();
     let mut code_to_path: HashMap<String, String> = HashMap::new();
     for lf in &local_files {
@@ -543,17 +1273,19 @@ pub fn audit_subscription(
         if !item_matches_watch(&sub, &item) {
             continue;
         }
-        let dedup_key = if !item.link.is_empty() {
-            item.link.to_lowercase()
+        let link_fp = normalize_url_fingerprint(&item.link);
+        let guid_fp = normalize_url_fingerprint(&item.guid);
+        let dedup_key = if !link_fp.is_empty() {
+            link_fp.clone()
         } else {
-            item.guid.to_lowercase()
+            guid_fp.clone()
         };
         if !seen_guids.insert(dedup_key) {
             continue;
         }
 
         let guid_lower = item.guid.to_lowercase();
-        let link_lower = item.link.to_lowercase();
+        let path_id = extract_path_id(&item.link).to_lowercase();
 
         // Check linked task in tasks map
         let linked_task = if !item.task_url.is_empty() {
@@ -564,11 +1296,11 @@ pub fn audit_subscription(
         .or_else(|| {
             tasks.values().find(|t| {
                 (!item.enclosure_url.is_empty() && t.url == item.enclosure_url)
-                    || (!item.link.is_empty()
+                    || (!link_fp.is_empty()
                         && t.options
                             .as_ref()
                             .and_then(|o| o.source_url.as_deref())
-                            .map(|u| u.eq_ignore_ascii_case(&item.link))
+                            .map(|u| normalize_url_fingerprint(u) == link_fp)
                             .unwrap_or(false))
             })
         });
@@ -614,9 +1346,16 @@ pub fn audit_subscription(
                     Some(t.url.clone()),
                 )
             }
-        } else if let Some(p) = nfo_id_to_path
-            .get(&guid_lower)
-            .or_else(|| nfo_id_to_path.get(&link_lower))
+        } else if let Some(p) = (!link_fp.is_empty())
+            .then(|| nfo_id_to_path.get(&link_fp))
+            .flatten()
+            .or_else(|| nfo_id_to_path.get(&guid_fp))
+            .or_else(|| nfo_id_to_path.get(&guid_lower))
+            .or_else(|| {
+                (path_id.chars().count() >= 3)
+                    .then(|| nfo_id_to_path.get(&path_id))
+                    .flatten()
+            })
         {
             (
                 WatchAuditStatus::Owned,
@@ -637,7 +1376,7 @@ pub fn audit_subscription(
                     None,
                 )
             } else {
-                // L3 fuzzy title match against local video filenames & NFO titles
+                // L3 fuzzy title match against local video filenames, Emby movie folders & NFO titles
                 let norm_item = normalize_match_text(&item.title);
                 let indexed = IndexedCatalogItem {
                     guid: item.guid.clone(),
@@ -645,7 +1384,7 @@ pub fn audit_subscription(
                     page_url: item.link.clone(),
                     pub_date: item.pub_date_text.clone(),
                     tags: item.tags.clone(),
-                    path_id: String::new(),
+                    path_id: extract_path_id(&item.link),
                     compact: norm_item.compact,
                     no_bracket: norm_item.no_bracket,
                     bigrams: norm_item.bigrams,
@@ -654,7 +1393,10 @@ pub fn audit_subscription(
                 let mut best_path: Option<String> = None;
                 for lf in &local_files {
                     let mut s = score_pair(&lf.norm_filename, &indexed);
-                    if let Some(ref nt) = lf.nfo_title_norm {
+                    if let Some(ref pf) = lf.norm_parent_folder {
+                        s = s.max(score_pair(pf, &indexed));
+                    }
+                    for nt in &lf.nfo_title_norms {
                         s = s.max(score_pair(nt, &indexed));
                     }
                     if s > best_score {
@@ -743,6 +1485,9 @@ pub fn audit_subscription(
         ignored,
         completeness_pct: completeness_pct.min(100),
         audited_at,
+        scanned_dirs: scan_dirs,
+        local_video_count,
+        upstream_sources,
         items: audit_items,
     })
 }
@@ -826,11 +1571,21 @@ pub async fn dispatch_auto_follow_for_source(
     queued
 }
 
+#[derive(Debug, Clone)]
+pub struct WatchActionTarget {
+    pub source_id: String,
+    pub guid: String,
+    pub link: String,
+    pub title: String,
+    pub enclosure_url: String,
+    pub source_name: String,
+}
+
 pub async fn act_on_watch_items(
     rss_service: &RssSubscriptionService,
     store: &Store,
     subscription_id: &str,
-    items: &[(String, String)], // (source_id, guid)
+    items: &[WatchActionTarget],
     action: &str,
     cancel: CancellationToken,
 ) -> CoreResult<WatchActionResult> {
@@ -844,34 +1599,68 @@ pub async fn act_on_watch_items(
     let mut errors = Vec::new();
     let now = now_ms();
 
-    for (source_id, guid) in items {
+    for target in items {
         match action {
             "ignore" => {
-                store.set_watch_override(&sub.id, guid, "ignored", now)?;
+                store.set_watch_override(&sub.id, &target.guid, "ignored", now)?;
                 updated += 1;
             }
             "mark_owned" => {
-                store.set_watch_override(&sub.id, guid, "owned", now)?;
+                store.set_watch_override(&sub.id, &target.guid, "owned", now)?;
                 updated += 1;
             }
             "unignore" => {
-                store.delete_watch_override(&sub.id, guid)?;
+                store.delete_watch_override(&sub.id, &target.guid)?;
                 updated += 1;
             }
             "download" => {
                 let save_dir = (!sub.save_dir.is_empty()).then(|| sub.save_dir.clone());
-                match rss_service
+                let res = match rss_service
                     .dispatch_watch_item(
-                        source_id,
-                        guid,
-                        save_dir,
+                        &target.source_id,
+                        &target.guid,
+                        save_dir.clone(),
                         Some(sub.auto_scrape),
                         cancel.clone(),
                     )
                     .await
                 {
+                    Ok(ok) => Ok(ok),
+                    Err(err)
+                        if !target.link.trim().is_empty()
+                            || !target.enclosure_url.trim().is_empty() =>
+                    {
+                        let synthetic_item = RssFeedItem {
+                            source_id: target.source_id.clone(),
+                            guid: target.guid.clone(),
+                            title: target.title.clone(),
+                            link: target.link.clone(),
+                            enclosure_url: target.enclosure_url.clone(),
+                            ..Default::default()
+                        };
+                        let sname = if target.source_name.is_empty() {
+                            sub.name.as_str()
+                        } else {
+                            target.source_name.as_str()
+                        };
+                        rss_service
+                            .dispatch_direct_watch_item(
+                                synthetic_item,
+                                sname,
+                                None,
+                                save_dir,
+                                Some(sub.auto_scrape),
+                                cancel.clone(),
+                            )
+                            .await
+                            .or(Err(err))
+                    }
+                    Err(err) => Err(err),
+                };
+
+                match res {
                     Ok(EnqueueOutcome::Queued) => {
-                        let _ = store.delete_watch_override(&sub.id, guid);
+                        let _ = store.delete_watch_override(&sub.id, &target.guid);
                         queued += 1;
                         updated += 1;
                     }
@@ -880,7 +1669,7 @@ pub async fn act_on_watch_items(
                     }
                     Err(err) => {
                         errors.push(RssActionErrorItem {
-                            guid: guid.clone(),
+                            guid: target.guid.clone(),
                             message: err.to_string(),
                         });
                     }
@@ -994,5 +1783,265 @@ mod tests {
             &sub,
             &sample_item("地球脉动 1080p 纪录片", &[], &[])
         ));
+    }
+
+    #[tokio::test]
+    async fn audit_detects_emby_output_dir_and_movie_nfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let emby_dir = tmp.path().join("emby_library");
+        let store = Store::open(&cache_dir, &EnvConfigDefaults::default()).unwrap();
+
+        // Save scrape config pointing output_dir to emby_dir, with all external scrape sources disabled
+        let mut sc = store.load_scrape_config("./downloads").unwrap();
+        sc.output_dir = emby_dir.to_string_lossy().to_string();
+        sc.scan_dirs = vec![tmp.path().join("empty_dl").to_string_lossy().to_string()];
+        for s in &mut sc.sources {
+            s.enabled = false;
+        }
+        store.save_scrape_config(&sc).unwrap();
+
+        // Create RSS source and 3 items for author "nana"
+        let rss_src = RssSource {
+            id: "rss-1".into(),
+            name: "测试站点".into(),
+            mode: crate::contract::RssSourceMode::Rss,
+            url: "https://example.com/rss.xml".into(),
+            enabled: true,
+            auto_download: false,
+            interval_minutes: 60,
+            max_per_fetch: 20,
+            item_pattern: String::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            use_regex: false,
+            smart_episode: false,
+            size_min_bytes: 0,
+            size_max_bytes: 0,
+            save_dir: String::new(),
+            referer: String::new(),
+            cookies: String::new(),
+            user_agent: String::new(),
+            auto_scrape: true,
+            scrape_mode: crate::contract::ScrapeMode::Organize,
+            scrape_output_dir: String::new(),
+            scrape_transfer_mode: crate::contract::ScrapeTransferMode::Move,
+            scrape_folder_template: crate::contract::ScrapeFolderTemplate::ActorTitle,
+            scrape_poster_crop: crate::contract::ScrapePosterCrop::Center,
+            scrape_download_images: true,
+            last_fetch_at: 0,
+            last_success_at: 0,
+            last_error: String::new(),
+            fail_count: 0,
+            seeded: true,
+            position: 1,
+            total_count: 3,
+            unread_count: 3,
+        };
+        store.save_rss_source(&rss_src).unwrap();
+
+        let items = vec![
+            RssFeedItem {
+                source_id: "rss-1".into(),
+                guid: "https://example.com/video/101?ref=rss".into(),
+                title: "nana - 第一部作品".into(),
+                link: "https://www.example.com/video/101/".into(),
+                authors: vec!["nana".into()],
+                status: RssItemStatus::New,
+                ..Default::default()
+            },
+            RssFeedItem {
+                source_id: "rss-1".into(),
+                guid: "guid-202".into(),
+                title: "nana - 第二部特别篇".into(),
+                link: "https://example.com/video/202.html".into(),
+                authors: vec!["nana".into()],
+                status: RssItemStatus::New,
+                ..Default::default()
+            },
+            RssFeedItem {
+                source_id: "rss-1".into(),
+                guid: "guid-303".into(),
+                title: "nana - 第三部未下载".into(),
+                link: "https://example.com/video/303".into(),
+                authors: vec!["nana".into()],
+                status: RssItemStatus::New,
+                ..Default::default()
+            },
+        ];
+        store.replace_rss_items("rss-1", &items).unwrap();
+
+        // Video 1: Emby organized directory with movie.nfo (XML entity + www/trailing slash difference)
+        let dir1 = emby_dir.join("nana").join("2025-05-01 第一部");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::write(dir1.join("renamed_file.mp4"), b"video").unwrap();
+        std::fs::write(
+            dir1.join("movie.nfo"),
+            r#"<movie><title>第一部作品</title><website>https://example.com/video/101?a=1&amp;b=2</website><uniqueid type="rss">101</uniqueid><actor><name>nana</name></actor></movie>"#,
+        )
+        .unwrap();
+
+        // Video 2: sidecar <stem>.nfo matching via <title>
+        let dir2 = emby_dir.join("nana").join("2025-05-02 第二部");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("custom_name.mp4"), b"video").unwrap();
+        std::fs::write(
+            dir2.join("custom_name.nfo"),
+            r#"<movie><title>nana - 第二部特别篇</title><actor><name>nana</name></actor></movie>"#,
+        )
+        .unwrap();
+
+        let sub = create_subscription(
+            &store,
+            WatchSubscriptionInput {
+                name: Some("nana".into()),
+                kind: Some(WatchKind::Author),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let audit = audit_subscription_async(&store, &[rss_src], &sub.id, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(audit.local_video_count, 2);
+        assert_eq!(audit.total, 3);
+        assert_eq!(audit.owned, 2);
+        assert_eq!(audit.missing, 1);
+        assert_eq!(audit.completeness_pct, 67);
+    }
+
+    #[tokio::test]
+    async fn search_authors_matches_rss_title_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("cache"), &EnvConfigDefaults::default()).unwrap();
+        let mut sc = store.load_scrape_config("./downloads").unwrap();
+        for s in &mut sc.sources {
+            s.enabled = false;
+        }
+        store.save_scrape_config(&sc).unwrap();
+
+        let rss_src = RssSource {
+            id: "rss-1".into(),
+            name: "测试源".into(),
+            mode: crate::contract::RssSourceMode::Rss,
+            url: "https://example.com/rss.xml".into(),
+            enabled: true,
+            auto_download: false,
+            interval_minutes: 60,
+            max_per_fetch: 20,
+            item_pattern: String::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            use_regex: false,
+            smart_episode: false,
+            size_min_bytes: 0,
+            size_max_bytes: 0,
+            save_dir: String::new(),
+            referer: String::new(),
+            cookies: String::new(),
+            user_agent: String::new(),
+            auto_scrape: true,
+            scrape_mode: crate::contract::ScrapeMode::InPlace,
+            scrape_output_dir: String::new(),
+            scrape_transfer_mode: crate::contract::ScrapeTransferMode::Move,
+            scrape_folder_template: crate::contract::ScrapeFolderTemplate::ActorTitle,
+            scrape_poster_crop: crate::contract::ScrapePosterCrop::Center,
+            scrape_download_images: true,
+            last_fetch_at: 0,
+            last_success_at: 0,
+            last_error: String::new(),
+            fail_count: 0,
+            seeded: true,
+            position: 1,
+            total_count: 1,
+            unread_count: 1,
+        };
+        store.save_rss_source(&rss_src).unwrap();
+        store
+            .replace_rss_items(
+                "rss-1",
+                &[RssFeedItem {
+                    source_id: "rss-1".into(),
+                    guid: "g-uu".into(),
+                    title: "UU睡不着 最新合集 4K".into(),
+                    link: "https://example.com/uu/1".into(),
+                    authors: vec![],
+                    tags: vec![],
+                    status: RssItemStatus::New,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        let hits =
+            search_authors_async(&store, &[rss_src], "UU睡不着", 20, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "UU睡不着");
+        assert_eq!(hits[0].count, 1);
+    }
+
+    #[test]
+    fn local_index_incremental_sync_and_single_upsert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let emby_dir = tmp.path().join("emby_library");
+        let dl_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&emby_dir).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let store = Store::open(&cache_dir, &EnvConfigDefaults::default()).unwrap();
+        let mut sc = store.load_scrape_config("./downloads").unwrap();
+        sc.output_dir = emby_dir.to_string_lossy().to_string();
+        sc.scan_dirs = vec![dl_dir.to_string_lossy().to_string()];
+        for s in &mut sc.sources {
+            s.enabled = false;
+        }
+        store.save_scrape_config(&sc).unwrap();
+
+        let v1 = emby_dir
+            .join("ActorA")
+            .join("2025-01-01 Ep1")
+            .join("v1.mp4");
+        let v2 = emby_dir
+            .join("ActorA")
+            .join("2025-01-02 Ep2")
+            .join("v2.mp4");
+        std::fs::create_dir_all(v1.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(v2.parent().unwrap()).unwrap();
+        std::fs::write(&v1, b"1").unwrap();
+        std::fs::write(&v2, b"2").unwrap();
+        std::fs::write(
+            v1.with_extension("nfo"),
+            "<movie><title>Ep1</title></movie>",
+        )
+        .unwrap();
+
+        // 1. First sync adds 2 videos
+        let s1 = sync_local_media_index(&store, &[], &[]).unwrap();
+        assert_eq!(s1.added, 2);
+        assert_eq!(s1.total_videos, 2);
+
+        // 2. Second sync with untouched files skips NFO parsing (unchanged == 2)
+        let s2 = sync_local_media_index(&store, &[], &[]).unwrap();
+        assert_eq!(s2.unchanged, 2);
+        assert_eq!(s2.added, 0);
+        assert_eq!(s2.updated, 0);
+        assert_eq!(s2.removed, 0);
+
+        // 3. Single O(1) upsert immediately makes newly downloaded video visible in SQLite
+        let v3 = dl_dir.join("new_download.mp4");
+        std::fs::write(&v3, b"3").unwrap();
+        assert!(index_single_local_video(&store, &v3.to_string_lossy()).unwrap());
+        assert_eq!(store.count_local_media().unwrap(), 3);
+
+        // 4. Removing v2 on disk and syncing removes its stale row
+        std::fs::remove_file(&v2).unwrap();
+        let s3 = sync_local_media_index(&store, &[], &[]).unwrap();
+        assert_eq!(s3.removed, 1);
+        assert_eq!(s3.total_videos, 2);
     }
 }

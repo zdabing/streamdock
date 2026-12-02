@@ -55,6 +55,22 @@ fn default_wp_host() -> String {
     VAL.clone()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMediaRecord {
+    pub path: String,
+    pub root_dir: String,
+    pub stem: String,
+    pub parent_folder: String,
+    pub file_mtime: i64,
+    pub nfo_mtime: i64,
+    pub nfo_titles: Vec<String>,
+    pub nfo_ids: Vec<String>,
+    pub nfo_actors: Vec<String>,
+    pub codes: Vec<String>,
+    pub indexed_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrapeTimingTotals {
@@ -733,6 +749,18 @@ impl Store {
                 PRIMARY KEY (subscription_id, guid),
                 FOREIGN KEY (subscription_id) REFERENCES watch_subscriptions(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS local_media_index (
+                path TEXT PRIMARY KEY,
+                root_dir TEXT NOT NULL,
+                file_mtime INTEGER NOT NULL,
+                nfo_mtime INTEGER NOT NULL,
+                indexed_at INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_local_media_root
+                ON local_media_index(root_dir);
             ",
         )?;
 
@@ -1437,6 +1465,97 @@ impl Store {
             params![subscription_id, guid],
         )?;
         Ok(())
+    }
+
+    pub fn count_local_media(&self) -> CoreResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM local_media_index", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn list_local_media(&self) -> CoreResult<Vec<LocalMediaRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT payload_json FROM local_media_index")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(rec) = serde_json::from_str::<LocalMediaRecord>(&row?) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_local_media(&self, rec: &LocalMediaRecord) -> CoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(rec)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO local_media_index(path, root_dir, file_mtime, nfo_mtime, indexed_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![rec.path, rec.root_dir, rec.file_mtime, rec.nfo_mtime, rec.indexed_at, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_local_media_batch(&self, records: &[LocalMediaRecord]) -> CoreResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO local_media_index(path, root_dir, file_mtime, nfo_mtime, indexed_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for rec in records {
+                let json = serde_json::to_string(rec)?;
+                stmt.execute(params![
+                    rec.path,
+                    rec.root_dir,
+                    rec.file_mtime,
+                    rec.nfo_mtime,
+                    rec.indexed_at,
+                    json
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_local_media_paths(&self, paths: &[String]) -> CoreResult<usize> {
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM local_media_index WHERE path = ?1")?;
+            for p in paths {
+                removed += stmt.execute(params![p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn delete_local_media_path(&self, path: &str) -> CoreResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM local_media_index WHERE path = ?1",
+            params![path],
+        )?;
+        Ok(())
+    }
+
+    pub fn local_media_last_sync_at(&self) -> CoreResult<i64> {
+        let conn = self.conn.lock().unwrap();
+        let ts: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(indexed_at), 0) FROM local_media_index",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(ts)
     }
 }
 

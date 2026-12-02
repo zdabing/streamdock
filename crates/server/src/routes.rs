@@ -226,6 +226,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             post(handle_watch_actions),
         )
         .route("/watch/authors", get(handle_search_watch_authors))
+        .route("/watch/index/sync", post(handle_sync_watch_index))
         .route("/config", get(handle_get_config).post(handle_set_config))
         .route("/tasks", get(handle_get_tasks))
         .route("/segments", get(handle_get_segments))
@@ -1464,14 +1465,16 @@ async fn handle_search_watch_authors(
     Query(query): Query<WatchAuthorQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let sources = state.rss_service.list_sources().await;
-    let store = state.store.clone();
-    let q = query.q;
+    let guard = ExtractionGuard::acquire(&state).await?;
     let limit = query.limit.unwrap_or(30);
-    let data = tokio::task::spawn_blocking(move || {
-        streamdock_core::watch_service::search_authors(&store, &sources, &q, limit)
-    })
-    .await
-    .map_err(|e| AppError::bad_request(e.to_string()))??;
+    let data = streamdock_core::watch_service::search_authors_async(
+        &state.store,
+        &sources,
+        &query.q,
+        limit,
+        guard.token.clone(),
+    )
+    .await?;
     Ok(Json(json!({ "code": 0, "data": data })))
 }
 
@@ -1480,15 +1483,36 @@ async fn handle_audit_watch_subscription(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let sources = state.rss_service.list_sources().await;
+    let guard = ExtractionGuard::acquire(&state).await?;
+    let data = streamdock_core::watch_service::audit_subscription_async(
+        &state.store,
+        &sources,
+        &id,
+        guard.token.clone(),
+    )
+    .await?;
+    state.broadcast_watch_subscriptions();
+    Ok(Json(json!({ "code": 0, "data": data })))
+}
+
+async fn handle_sync_watch_index(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let sources = state.rss_service.list_sources().await;
     let store = state.store.clone();
-    let sub_id = id.clone();
-    let data = tokio::task::spawn_blocking(move || {
-        streamdock_core::watch_service::audit_subscription(&store, &sources, &sub_id)
+    let res = tokio::task::spawn_blocking(move || {
+        streamdock_core::watch_service::sync_local_media_index(&store, &sources, &[])
     })
     .await
     .map_err(|e| AppError::bad_request(e.to_string()))??;
-    state.broadcast_watch_subscriptions();
-    Ok(Json(json!({ "code": 0, "data": data })))
+    Ok(Json(json!({
+        "code": 0,
+        "message": format!(
+            "本地媒体库同步完成：共 {} 个视频（新增 {}、更新 {}、清理 {}）",
+            res.total_videos, res.added, res.updated, res.removed
+        ),
+        "data": res
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -1496,6 +1520,14 @@ async fn handle_audit_watch_subscription(
 struct WatchActionItemPayload {
     source_id: String,
     guid: String,
+    #[serde(default)]
+    link: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    enclosure_url: String,
+    #[serde(default)]
+    source_name: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -1512,16 +1544,23 @@ async fn handle_watch_actions(
     Json(body): Json<WatchActionBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let guard = ExtractionGuard::acquire(&state).await?;
-    let pairs: Vec<(String, String)> = body
+    let targets: Vec<streamdock_core::watch_service::WatchActionTarget> = body
         .items
         .into_iter()
-        .map(|it| (it.source_id, it.guid))
+        .map(|it| streamdock_core::watch_service::WatchActionTarget {
+            source_id: it.source_id,
+            guid: it.guid,
+            link: it.link,
+            title: it.title,
+            enclosure_url: it.enclosure_url,
+            source_name: it.source_name,
+        })
         .collect();
     let data = streamdock_core::watch_service::act_on_watch_items(
         &state.rss_service,
         &state.store,
         &id,
-        &pairs,
+        &targets,
         &body.action,
         guard.token.clone(),
     )

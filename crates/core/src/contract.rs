@@ -1137,6 +1137,12 @@ pub struct WatchAuditResult {
     pub ignored: usize,
     pub completeness_pct: u32,
     pub audited_at: i64,
+    #[serde(default)]
+    pub scanned_dirs: Vec<String>,
+    #[serde(default)]
+    pub local_video_count: usize,
+    #[serde(default)]
+    pub upstream_sources: Vec<String>,
     pub items: Vec<WatchAuditItem>,
 }
 
@@ -1147,6 +1153,18 @@ pub struct WatchActionResult {
     pub skipped: usize,
     pub updated: usize,
     pub errors: Vec<RssActionErrorItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchIndexSyncResult {
+    pub scanned_dirs: Vec<String>,
+    pub total_videos: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub synced_at: i64,
 }
 
 // Note: ScrapePreviewItem uses `match` in TS (`match?: ScrapeCandidate`).

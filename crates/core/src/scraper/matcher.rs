@@ -390,6 +390,9 @@ pub async fn load_rss_catalog(
         }
         let xml = tokio::select! {
             _ = cancel.cancelled() => return Err(CoreError::aborted()),
+            _ = tokio::time::sleep(Duration::from_secs(REQUEST_TIMEOUT_SECS)) => {
+                return Err(CoreError::msg("读取 RSS 响应超时"));
+            }
             t = resp.text() => t?,
         };
         let (feed_title, raw_items) = parse_rss_catalog_xml(&xml, &href);
@@ -1066,4 +1069,188 @@ pub async fn search_wordpress_posts(
         j = resp.json() => j?,
     };
     Ok((parse_wordpress_posts(&json, &origin), wp_total))
+}
+
+pub async fn search_wordpress_posts_paged(
+    api_url: &str,
+    query: &str,
+    referer: Option<&str>,
+    per_page: usize,
+    max_pages: usize,
+    cancel: &CancellationToken,
+) -> CoreResult<(Vec<WpPostItem>, Option<usize>)> {
+    let per_page = per_page.clamp(1, 100);
+    let max_pages = max_pages.clamp(1, 10);
+    let base = Url::parse(api_url)?;
+    let origin = base.origin().ascii_serialization();
+    let eff_ref = referer
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{origin}/"));
+    let client = scraper_http_client();
+
+    let mut all_posts: Vec<WpPostItem> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut reported_total: Option<usize> = None;
+
+    let fetch_page = |extra_key: &str, extra_val: &str, page: usize| {
+        let mut endpoint = base.clone();
+        endpoint
+            .query_pairs_mut()
+            .append_pair(extra_key, extra_val)
+            .append_pair("per_page", &per_page.to_string())
+            .append_pair("page", &page.to_string())
+            .append_pair("_embed", "1");
+        let url_str = endpoint.to_string();
+        let ref_str = eff_ref.clone();
+        let client_ref = client.clone();
+        let cancel_ref = cancel.clone();
+        let origin_str = origin.clone();
+        async move {
+            let resp = tokio::select! {
+                _ = cancel_ref.cancelled() => return Err(CoreError::aborted()),
+                _ = tokio::time::sleep(Duration::from_secs(REQUEST_TIMEOUT_SECS)) => {
+                    return Err(CoreError::msg("WordPress 检索超时"));
+                }
+                r = client_ref
+                    .get(&url_str)
+                    .header("user-agent", DEFAULT_SCRAPER_UA)
+                    .header("accept", "application/json")
+                    .header("referer", &ref_str)
+                    .send() => r?,
+            };
+            if !resp.status().is_success() {
+                let st = resp.status().as_u16();
+                return Err(CoreError::msg(format!("WordPress 检索失败：HTTP {st}")));
+            }
+            let total = resp
+                .headers()
+                .get("x-wp-total")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok());
+            let total_pages = resp
+                .headers()
+                .get("x-wp-totalpages")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let json: serde_json::Value = tokio::select! {
+                _ = cancel_ref.cancelled() => return Err(CoreError::aborted()),
+                _ = tokio::time::sleep(Duration::from_secs(REQUEST_TIMEOUT_SECS)) => {
+                    return Err(CoreError::msg("读取 WordPress 响应超时"));
+                }
+                j = resp.json() => j?,
+            };
+            Ok((
+                parse_wordpress_posts(&json, &origin_str),
+                total,
+                total_pages,
+            ))
+        }
+    };
+
+    if let Ok((posts, total, total_pages)) = fetch_page("search", query, 1).await {
+        reported_total = total;
+        for p in posts {
+            if seen_urls.insert(p.page_url.to_lowercase()) {
+                all_posts.push(p);
+            }
+        }
+        let pages_to_fetch = total_pages.min(max_pages);
+        for page in 2..=pages_to_fetch {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match fetch_page("search", query, page).await {
+                Ok((more, _, _)) => {
+                    if more.is_empty() {
+                        break;
+                    }
+                    for p in more {
+                        if seen_urls.insert(p.page_url.to_lowercase()) {
+                            all_posts.push(p);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let tags_api = api_url.replace("/posts", "/tags");
+    if tags_api != api_url {
+        if let Ok(mut tag_ep) = Url::parse(&tags_api) {
+            tag_ep
+                .query_pairs_mut()
+                .append_pair("search", query)
+                .append_pair("per_page", "10");
+            let tag_resp = tokio::select! {
+                _ = cancel.cancelled() => None,
+                _ = tokio::time::sleep(Duration::from_secs(10)) => None,
+                r = client
+                    .get(tag_ep.as_str())
+                    .header("user-agent", DEFAULT_SCRAPER_UA)
+                    .header("accept", "application/json")
+                    .header("referer", &eff_ref)
+                    .send() => r.ok(),
+            };
+            if let Some(resp) = tag_resp {
+                if resp.status().is_success() {
+                    if let Ok(serde_json::Value::Array(arr)) =
+                        resp.json::<serde_json::Value>().await
+                    {
+                        let q_low = query.trim().to_lowercase();
+                        let tag_ids: Vec<String> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                let name = item.get("name")?.as_str()?.trim().to_lowercase();
+                                let id = item.get("id")?.as_u64()?;
+                                if !q_low.is_empty() && (name == q_low || name.contains(&q_low)) {
+                                    Some(id.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .take(3)
+                            .collect();
+                        if !tag_ids.is_empty() {
+                            let tag_param = tag_ids.join(",");
+                            if let Ok((posts, t_total, t_pages)) =
+                                fetch_page("tags", &tag_param, 1).await
+                            {
+                                if let Some(tt) = t_total {
+                                    reported_total = Some(reported_total.unwrap_or(0).max(tt));
+                                }
+                                for p in posts {
+                                    if seen_urls.insert(p.page_url.to_lowercase()) {
+                                        all_posts.push(p);
+                                    }
+                                }
+                                for page in 2..=t_pages.min(max_pages) {
+                                    if cancel.is_cancelled() {
+                                        break;
+                                    }
+                                    match fetch_page("tags", &tag_param, page).await {
+                                        Ok((more, _, _)) => {
+                                            if more.is_empty() {
+                                                break;
+                                            }
+                                            for p in more {
+                                                if seen_urls.insert(p.page_url.to_lowercase()) {
+                                                    all_posts.push(p);
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((all_posts, reported_total))
 }

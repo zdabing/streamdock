@@ -504,6 +504,9 @@ export interface WatchAuditResult {
   ignored: number;
   completenessPct: number;
   auditedAt: number;
+  scannedDirs?: string[];
+  localVideoCount?: number;
+  upstreamSources?: string[];
   items: WatchAuditItem[];
 }
 export interface WatchActionResult {
@@ -511,4 +514,13 @@ export interface WatchActionResult {
   skipped: number;
   updated: number;
   errors: { guid: string; message: string }[];
+}
+export interface WatchIndexSyncResult {
+  scannedDirs: string[];
+  totalVideos: number;
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  syncedAt: number;
 }

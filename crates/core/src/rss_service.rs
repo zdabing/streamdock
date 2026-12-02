@@ -440,6 +440,84 @@ impl RssSubscriptionService {
         Ok(outcome)
     }
 
+    pub async fn dispatch_direct_watch_item(
+        &self,
+        mut item: RssFeedItem,
+        source_name: &str,
+        referer: Option<String>,
+        save_dir_override: Option<String>,
+        auto_scrape_override: Option<bool>,
+        cancel: CancellationToken,
+    ) -> CoreResult<EnqueueOutcome> {
+        let server_cfg = self
+            .store
+            .load_server_config(&crate::store::EnvConfigDefaults::default())
+            .ok();
+        let fallback_dir = server_cfg
+            .as_ref()
+            .map(|c| c.save_dir.as_str())
+            .unwrap_or("./downloads");
+        let scrape_cfg = self.store.load_scrape_config(fallback_dir).ok();
+        let eff_save_dir = save_dir_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+        let synthetic = RssSource {
+            id: item.source_id.clone(),
+            name: source_name.to_string(),
+            mode: RssSourceMode::Rss,
+            url: item.link.clone(),
+            enabled: true,
+            auto_download: false,
+            interval_minutes: 60,
+            max_per_fetch: 20,
+            item_pattern: String::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            use_regex: false,
+            smart_episode: false,
+            size_min_bytes: 0,
+            size_max_bytes: 0,
+            save_dir: eff_save_dir,
+            referer: referer.unwrap_or_default(),
+            cookies: String::new(),
+            user_agent: String::new(),
+            auto_scrape: auto_scrape_override.unwrap_or(true),
+            scrape_mode: scrape_cfg
+                .as_ref()
+                .map(|c| c.mode)
+                .unwrap_or(crate::contract::ScrapeMode::InPlace),
+            scrape_output_dir: scrape_cfg
+                .as_ref()
+                .map(|c| c.output_dir.clone())
+                .unwrap_or_default(),
+            scrape_transfer_mode: scrape_cfg
+                .as_ref()
+                .map(|c| c.transfer_mode)
+                .unwrap_or(crate::contract::ScrapeTransferMode::Move),
+            scrape_folder_template: scrape_cfg
+                .as_ref()
+                .map(|c| c.folder_template)
+                .unwrap_or(crate::contract::ScrapeFolderTemplate::ActorTitle),
+            scrape_poster_crop: scrape_cfg
+                .as_ref()
+                .map(|c| c.poster_crop)
+                .unwrap_or(crate::contract::ScrapePosterCrop::Center),
+            scrape_download_images: scrape_cfg
+                .as_ref()
+                .map(|c| c.download_images)
+                .unwrap_or(true),
+            last_fetch_at: 0,
+            last_success_at: 0,
+            last_error: String::new(),
+            fail_count: 0,
+            seeded: true,
+            position: 0,
+            total_count: 0,
+            unread_count: 0,
+        };
+        self.dispatch_download(&synthetic, &mut item, &cancel).await
+    }
+
     pub async fn refresh_source(
         &self,
         id: &str,

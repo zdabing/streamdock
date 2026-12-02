@@ -30,6 +30,7 @@ import type {
   WatchAuditResult,
   WatchAuditStatus,
   WatchAuthorCandidate,
+  WatchIndexSyncResult,
   WatchKind,
   WatchMatchLogic,
   WatchMode,
@@ -322,6 +323,7 @@ const watchAuditError = ref('');
 const watchStatusFilter = ref<'missing' | 'maybe_owned' | 'downloading' | 'owned' | 'ignored' | 'all'>('missing');
 const watchSelectedGuids = reactive(new Set<string>());
 const watchActionBusy = ref(false);
+const watchSyncBusy = ref(false);
 const watchEditorOpen = ref(false);
 const watchEditingSub = ref<WatchSubscription | null>(null);
 const watchDeleteSub = ref<WatchSubscription | null>(null);
@@ -338,6 +340,7 @@ const watchForm = reactive({
   autoDownload: true,
   excludePattern: '',
   saveDir: '',
+  scanDirsText: '',
   minMatchScore: 75,
   autoScrape: true,
   enabled: true,
@@ -400,6 +403,21 @@ async function runWatchAudit() {
   }
 }
 
+async function syncWatchLocalIndex() {
+  watchSyncBusy.value = true;
+  try {
+    const res = await api<WatchIndexSyncResult>('watch/index/sync', {});
+    notify(`本地库同步完成：共 ${res.totalVideos} 个视频（新增 ${res.added}、更新 ${res.updated}、清理 ${res.removed}）`);
+    if (activeWatchSub.value) {
+      await runWatchAudit();
+    }
+  } catch (error) {
+    notify((error as Error).message, true);
+  } finally {
+    watchSyncBusy.value = false;
+  }
+}
+
 async function searchWatchAuthors(q = watchAuthorQuery.value) {
   watchAuthorSearching.value = true;
   try {
@@ -440,6 +458,7 @@ async function openWatchEditor(sub: WatchSubscription | null) {
   watchForm.autoDownload = sub ? sub.autoDownload : true;
   watchForm.excludePattern = sub?.excludePattern ?? '';
   watchForm.saveDir = sub?.saveDir ?? '';
+  watchForm.scanDirsText = sub?.scanDirs?.join('\n') ?? '';
   watchForm.minMatchScore = sub?.minMatchScore ?? 75;
   watchForm.autoScrape = sub ? sub.autoScrape : true;
   watchForm.enabled = sub ? sub.enabled : true;
@@ -475,7 +494,14 @@ async function actWatchItems(targets: WatchAuditItem[], actionType: 'download' |
   try {
     const res = await api<WatchActionResult>(`watch/subscriptions/${encodeURIComponent(sub.id)}/actions`, {
       action: actionType,
-      items: targets.map(it => ({ sourceId: it.sourceId, guid: it.guid })),
+      items: targets.map(it => ({
+        sourceId: it.sourceId,
+        guid: it.guid,
+        link: it.link,
+        title: it.title,
+        enclosureUrl: it.enclosureUrl,
+        sourceName: it.sourceName,
+      })),
     });
     watchSelectedGuids.clear();
     if (actionType === 'download') {
@@ -1222,6 +1248,10 @@ async function modalSubmit() {
         autoDownload: watchForm.autoDownload,
         excludePattern: watchForm.excludePattern.trim(),
         saveDir: watchForm.saveDir.trim(),
+        scanDirs: watchForm.scanDirsText
+          .split(/[\n\r]+/)
+          .map(s => s.trim())
+          .filter(Boolean),
         minMatchScore: Number(watchForm.minMatchScore) || 75,
         autoScrape: watchForm.autoScrape,
         enabled: watchForm.enabled,
@@ -2803,6 +2833,11 @@ onBeforeUnmount(() => {
               <p>支持多作者追更与多关键字追更，新片自动入队下载或一键查漏补全本地库</p>
             </div>
             <div class="sd-topbar-actions">
+              <button type="button" class="btn btn-secondary" :disabled="watchSyncBusy || connection !== 'online'" @click="syncWatchLocalIndex">
+                <span v-if="watchSyncBusy" class="spinner mini" />
+                <AppIcon v-else name="folder" :size="15" />
+                <span>{{ watchSyncBusy ? '同步中…' : '同步本地库' }}</span>
+              </button>
               <button type="button" class="btn btn-primary" :disabled="connection !== 'online'" @click="openWatchEditor(null)">
                 <AppIcon name="plus" :size="15" />
                 <span>新建追更</span>
@@ -2913,6 +2948,15 @@ onBeforeUnmount(() => {
                 <div class="sd-progress-track">
                   <div class="sd-progress-fill" :class="{ done: watchAudit.missing === 0 }" :style="{ width: `${watchAudit.completenessPct}%` }" />
                 </div>
+                <p
+                  v-if="watchAudit.scannedDirs || watchAudit.upstreamSources"
+                  class="field-help"
+                  style="margin: 0"
+                  :title="watchAudit.scannedDirs?.join('\n') || ''"
+                >
+                  本地索引 {{ watchAudit.localVideoCount ?? 0 }} 个视频（覆盖 {{ watchAudit.scannedDirs?.length || 0 }} 个目录，零扫描秒读）
+                  <template v-if="watchAudit.upstreamSources?.length"> · 数据源：{{ watchAudit.upstreamSources.join(' · ') }}</template>
+                </p>
               </div>
 
               <div class="sd-rss-controls">
@@ -4058,6 +4102,14 @@ onBeforeUnmount(() => {
                 <input id="watch-savedir" v-model="watchForm.saveDir" :placeholder="config.saveDir || './downloads'" />
               </div>
             </div>
+
+            <label class="field-label" for="watch-scandirs">本地查漏比对目录 <span class="field-note">可选，一行一个</span></label>
+            <textarea
+              id="watch-scandirs"
+              v-model="watchForm.scanDirsText"
+              rows="2"
+              placeholder="留空自动扫描 Emby 归档目录、刮削目录与下载目录"
+            />
 
             <label v-if="watchForm.mode !== 'backfill'" class="check-field">
               <input v-model="watchForm.autoDownload" type="checkbox" />

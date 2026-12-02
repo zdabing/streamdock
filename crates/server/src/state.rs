@@ -1048,6 +1048,7 @@ impl ServerState {
         let res = download_resource(&task_url, &exec, cancel.clone()).await;
 
         let mut should_scrape = false;
+        let mut completed_video_path: Option<String> = None;
         match res {
             Ok(result) => {
                 let filepath_size = match result.filepath {
@@ -1081,7 +1082,8 @@ impl ServerState {
                             t.stats.phase = Some(TaskPhase::Done);
                             t.stats.progress = Some(100.0);
                             t.stats.filename = Some(path_basename(&fp));
-                            t.stats.local_video = Some(fp);
+                            t.stats.local_video = Some(fp.clone());
+                            completed_video_path = Some(fp);
                             if let Some(sz) = filepath_size {
                                 t.stats.downloaded_size = Some(sz);
                             }
@@ -1125,6 +1127,14 @@ impl ServerState {
                     }
                 }
             }
+        }
+
+        if let Some(fp) = completed_video_path {
+            let store_c = self.store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = streamdock_core::watch_service::index_single_local_video(&store_c, &fp);
+            })
+            .await;
         }
 
         if should_scrape && !cancel.is_cancelled() {
@@ -1204,6 +1214,8 @@ impl ServerState {
         )
         .await;
 
+        let old_video_path = req.items.first().map(|it| it.file_path.clone());
+        let mut scrape_succeeded = false;
         let updated = {
             let mut guard = self.inner.lock().unwrap();
             let Some(t) = guard.tasks.get_mut(task_url) else {
@@ -1213,6 +1225,7 @@ impl ServerState {
                 Ok(res) => {
                     if let Some(outcome) = res.results.into_iter().next() {
                         if outcome.status == ScrapeOutcomeStatus::Success {
+                            scrape_succeeded = true;
                             t.scrape_status = Some(TaskScrapeStatus::Done);
                             t.scrape_message = Some(String::new());
                             t.nfo_path = outcome.nfo_path;
@@ -1241,6 +1254,23 @@ impl ServerState {
             }
             t.clone()
         };
+
+        if scrape_succeeded {
+            let store_c = self.store.clone();
+            let new_path = updated.stats.local_video.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let (Some(old_p), Some(new_p)) = (&old_video_path, &new_path) {
+                    if old_p != new_p && !std::path::Path::new(old_p).exists() {
+                        streamdock_core::watch_service::remove_local_media_path(&store_c, old_p);
+                    }
+                }
+                if let Some(ref new_p) = new_path {
+                    let _ =
+                        streamdock_core::watch_service::index_single_local_video(&store_c, new_p);
+                }
+            })
+            .await;
+        }
 
         let _ = self.flush_tasks().await;
         self.broadcast_tasks_now().await;
@@ -1356,6 +1386,7 @@ impl ServerState {
                                 return Err(err.into());
                             }
                         }
+                        streamdock_core::watch_service::remove_local_media_path(&self.store, &lv);
                     }
                 }
             }
@@ -1470,6 +1501,27 @@ impl ServerState {
                     }
                     st_done.schedule_scrape_broadcast(false);
                     st_done.schedule_scrape_save(false);
+                    if outcome.status == ScrapeOutcomeStatus::Success {
+                        let store_c = st_done.store.clone();
+                        let old_p = outcome.file_path.clone();
+                        let new_p = outcome
+                            .target_video_path
+                            .clone()
+                            .unwrap_or_else(|| outcome.file_path.clone());
+                        tokio::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if old_p != new_p && !std::path::Path::new(&old_p).exists() {
+                                    streamdock_core::watch_service::remove_local_media_path(
+                                        &store_c, &old_p,
+                                    );
+                                }
+                                let _ = streamdock_core::watch_service::index_single_local_video(
+                                    &store_c, &new_p,
+                                );
+                            })
+                            .await;
+                        });
+                    }
                 });
 
             let run_res = run_media_scrape(
