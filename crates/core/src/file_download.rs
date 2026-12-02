@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
@@ -346,7 +346,7 @@ pub async fn file_download(
                 }));
                 report(&stats);
 
-                let mut file = if offset > 0 {
+                let raw_file = if offset > 0 {
                     let mut f = tokio::fs::OpenOptions::new()
                         .create(true)
                         .write(true)
@@ -358,6 +358,7 @@ pub async fn file_download(
                 } else {
                     tokio::fs::File::create(&partial_path).await?
                 };
+                let mut file = BufWriter::with_capacity(512 * 1024, raw_file);
 
                 let tick_cancel = child_cancel.child_token();
                 let tick_dl = downloaded.clone();
@@ -441,6 +442,10 @@ pub async fn file_download(
                     Ok(())
                 }
                 .await;
+                if stream_res.is_err() {
+                    let _ = file.flush().await;
+                }
+                drop(file);
 
                 tick_cancel.cancel();
                 let _ = tick_handle.await;

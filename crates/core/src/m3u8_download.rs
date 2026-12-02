@@ -330,14 +330,31 @@ pub async fn m3u8_download(
         let completed_bytes = Arc::new(AtomicU64::new(0));
         let mut init_success = 0usize;
 
+        // 预先用单次 read_dir 扫描缓存目录中已有分片大小，避免逐个分片发出 N 次 stat
+        let mut existing_sizes: HashMap<PathBuf, u64> = HashMap::new();
+        let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
+        for seg in &info.data {
+            if let Some(p) = seg.ts_out.parent() {
+                parent_dirs.insert(p.to_path_buf());
+            }
+        }
+        for dir in parent_dirs {
+            if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+                while let Ok(Some(entry)) = rd.next_entry().await {
+                    if let Ok(meta) = entry.metadata().await {
+                        if meta.is_file() && meta.len() > 0 {
+                            existing_sizes.insert(entry.path(), meta.len());
+                        }
+                    }
+                }
+            }
+        }
+
         for (index, seg) in info.data.iter_mut().enumerate() {
             if child_cancel.is_cancelled() {
                 return Err(CoreError::aborted());
             }
-            let size = tokio::fs::metadata(&seg.ts_out)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let size = existing_sizes.get(&seg.ts_out).copied().unwrap_or(0);
             let cached = size > 0;
             if opts.retry_failed_only && !failed_set.contains(&index) && !cached {
                 return Err(CoreError::msg(format!(
@@ -449,6 +466,7 @@ pub async fn m3u8_download(
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(500));
                 interval.tick().await; // skip immediate tick
+                let mut last_state_flush = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
                         _ = tick_tok.cancelled() => break,
@@ -463,7 +481,10 @@ pub async fn m3u8_download(
                                     main_cancel.cancel();
                                 }
                             }
-                            if dirty.swap(false, Ordering::Relaxed) {
+                            if last_state_flush.elapsed() >= Duration::from_secs(3)
+                                && dirty.swap(false, Ordering::Relaxed)
+                            {
+                                last_state_flush = tokio::time::Instant::now();
                                 let snapshot_clone = snap_arc.lock().unwrap().clone();
                                 let _g = write_lock.lock().await;
                                 let _ = write_json_atomic(&state_path, &snapshot_clone).await;

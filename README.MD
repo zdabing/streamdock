@@ -4,10 +4,10 @@
 
 服务端与 CLI 基于 **Rust**（单一原生可执行文件 + **SQLite WAL** 持久化 + 内嵌 Vue WebUI），Docker 镜像仅包含 Alpine、FFmpeg、tini 与 `streamdock` 二进制文件，无 Node.js 运行时或浏览器内核开销。
 
-- M3U8 / HLS 下载、AES-128 解密和 FFmpeg 无损合并。
+- M3U8 / HLS 下载、AES-128 解密和 FFmpeg 无损合并（断点续传支持目录级批量缓存校验、HLS `state.json` 节流落盘与直链 512 KiB 写缓冲，降低机械盘小文件与系统调用开销）。
 - MP4 等视频、MP3 / M4A / AAC / WAV / FLAC / OGG / Opus 等音频、VTT / SRT 等字幕直链下载。
 - 网页媒体提取和部分平台分享链接解析（抖音、微博、皮皮虾及内置签名站点）。
-- 批量下载、暂停续传、失败重试和任务管理（任务/配置/订阅/刮削记录持久化到 `<cacheDir>/streamdock.db`）。
+- 批量下载、暂停续传、失败重试和任务管理（任务/配置/订阅/刮削/本地库索引以增量 `UPSERT` 持久化到 `<cacheDir>/streamdock.db` SQLite WAL）。
 - 从旧版 Node/JSON 缓存平滑升级：首次启动检测到 `<cacheDir>` 下的 `config.json`、`cache.json`、`scrape-config.json`、`scrape-job.json`、`rss-sources.json` 与 `rss-items/*.json` 时，自动在事务内导入 SQLite。
 - 脚本猫（`v1.2+`）发送媒体链接、清晰度信息、页面片名和详情页地址。
 - 提供内置 WebUI（`rust-embed` 单二进制内嵌，也支持 `--web-dir` / `DS_WEB_DIR` 运行时覆盖）与 CLI。
@@ -30,7 +30,7 @@ docker compose -f docker/docker-compose.yml up --build -d
 
 服务端内置无 500 条数量限制的 RSS / Atom 与公开 HTML 列表订阅中心，并与下载任务和 Emby 刮削引擎原生打通：
 
-- **全量索引与服务端分页**：支持单源拉取最多 **50,000 条**（最高 32 MiB XML）条目并存入 SQLite 索引表，提供关键词实时搜索、状态筛选与正/倒序分页浏览。
+- **全量索引与服务端分页**：支持单源拉取最多 **50,000 条**（最高 32 MiB XML）条目并按增量 `UPSERT` 存入 SQLite 索引表，提供关键词实时搜索、状态筛选与正/倒序分页浏览；若站点同源提供 `/search-index.json` 搜索索引，自动按视频 ID 补全 RSS XML 缺失的 UP 主/作者信息。
 - **收集模式与自动下载**：新建订阅源默认启用 **收集模式**（全部历史入库为“新条目”供手工筛选批量下载）；开启 **自动下载** 后，首轮历史自动标为“历史跳过”，仅对后续新增且命中包含/排除/正则/体积/智能剧集去重规则的条目按每轮上限自动入队，并支持失败指数退避定时轮询。
 - **直链与详情页提取**：既支持 `.m3u8` / `.mp4` 等标准 `<enclosure>` 直链，也支持自动解析视频详情页抽取 `.m3u8` 并携带来源 `Referer` 下载。
 - **下载完成精确生成 NFO**：订阅源入队时自动绑定精确详情页链接，视频下载合并完成后直接调用刮削引擎写入 Emby/Jellyfin 标准 `.nfo` 与 FFmpeg 2:3 竖版 `poster`（支持原地刮削或按 `演员/日期 片名/` 目录归档）；若刮削失败不影响视频已完成状态，可在任务列表一键「重刮 NFO」。

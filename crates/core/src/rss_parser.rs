@@ -4,9 +4,10 @@ use crate::extractor::{ExtractMediaOptions, extract_media};
 use crate::http::{global_http_client, sha256_hex};
 use chrono::DateTime;
 use regex::Regex;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -782,6 +783,158 @@ async fn fetch_text_safe(
     Err(CoreError::msg("请求重定向次数过多"))
 }
 
+const AUTHOR_INDEX_TTL_MS: i64 = 15 * 60_000;
+const AUTHOR_INDEX_MAX_BYTES: usize = 16 * 1024 * 1024;
+static AUTHOR_INDEX_CACHE: OnceLock<AsyncMutex<HashMap<String, (i64, HashMap<String, String>)>>> =
+    OnceLock::new();
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 解析站点同源 `/search-index.json` 中的视频 ID -> 作者映射。
+pub fn parse_search_index_author_map(json_text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(serde_json::Value::Array(entries)) =
+        serde_json::from_str::<serde_json::Value>(json_text)
+    else {
+        return map;
+    };
+    for entry in entries {
+        let pair = match entry {
+            serde_json::Value::Array(ref arr) if arr.len() >= 3 => {
+                let id_opt = arr[0]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| arr[0].as_u64().map(|n| n.to_string()))
+                    .or_else(|| arr[0].as_i64().map(|n| n.to_string()));
+                let author_opt = arr[2].as_str().map(|s| s.trim().to_string());
+                match (id_opt, author_opt) {
+                    (Some(id), Some(author)) if !id.is_empty() && !author.is_empty() => {
+                        Some((id, author))
+                    }
+                    _ => None,
+                }
+            }
+            serde_json::Value::Object(ref obj) => {
+                let id_opt = obj.get("id").and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+                let author_opt = obj
+                    .get("nickname")
+                    .or_else(|| obj.get("author"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string());
+                match (id_opt, author_opt) {
+                    (Some(id), Some(author)) if !id.is_empty() && !author.is_empty() => {
+                        Some((id, author))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((id, author)) = pair {
+            map.insert(id.to_ascii_lowercase(), author);
+        }
+    }
+    map
+}
+
+pub async fn fetch_origin_author_map(
+    base_url: &str,
+    referer: &str,
+    cookies: &str,
+    user_agent: &str,
+    cancel: &CancellationToken,
+) -> HashMap<String, String> {
+    if cancel.is_cancelled() {
+        return HashMap::new();
+    }
+    let Ok(parsed) = Url::parse(base_url.trim()) else {
+        return HashMap::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return HashMap::new();
+    }
+    let origin = parsed.origin();
+    let origin_str = origin.ascii_serialization();
+    let now = now_epoch_ms();
+    let cache = AUTHOR_INDEX_CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().await;
+        if let Some((fetched_at, map)) = guard.get(&origin_str) {
+            if now.saturating_sub(*fetched_at) < AUTHOR_INDEX_TTL_MS {
+                return map.clone();
+            }
+        }
+    }
+
+    let index_url = format!("{origin_str}/search-index.json");
+    let eff_ref = if referer.trim().is_empty() {
+        format!("{origin_str}/")
+    } else {
+        referer.trim().to_string()
+    };
+    let fetch_cancel = CancellationToken::new();
+    let timeout_fut = tokio::time::sleep(Duration::from_secs(12));
+    let res = tokio::select! {
+        _ = cancel.cancelled() => Err(CoreError::aborted()),
+        _ = timeout_fut => Err(CoreError::msg("作者索引请求超时")),
+        r = fetch_text_safe(
+            &index_url,
+            Some(&origin),
+            cookies,
+            &eff_ref,
+            user_agent,
+            "application/json",
+            AUTHOR_INDEX_MAX_BYTES,
+            &fetch_cancel,
+        ) => r,
+    };
+
+    if cancel.is_cancelled() {
+        return HashMap::new();
+    }
+
+    let map = match res {
+        Ok((_, text)) => parse_search_index_author_map(&text),
+        Err(_) => HashMap::new(),
+    };
+    let mut guard = cache.lock().await;
+    guard.insert(origin_str, (now_epoch_ms(), map.clone()));
+    map
+}
+
+pub fn enrich_items_with_author_map(
+    items: &mut [ParsedFeedItem],
+    author_map: &HashMap<String, String>,
+) {
+    if author_map.is_empty() {
+        return;
+    }
+    for item in items {
+        let mut pid = crate::scraper::detail::extract_path_id(&item.link).to_ascii_lowercase();
+        if pid.is_empty() {
+            pid = crate::scraper::detail::extract_path_id(&item.guid).to_ascii_lowercase();
+        }
+        if pid.is_empty() {
+            continue;
+        }
+        if let Some(author) = author_map.get(&pid) {
+            if !item.authors.iter().any(|a| a.eq_ignore_ascii_case(author)) {
+                item.authors.insert(0, author.clone());
+            }
+        }
+    }
+}
+
 pub async fn fetch_and_parse_feed(
     opts: &FetchFeedOptions,
     cancel: &CancellationToken,
@@ -813,14 +966,22 @@ pub async fn fetch_and_parse_feed(
     )
     .await?;
 
-    match opts.mode {
-        RssSourceMode::Html => parse_html_feed(&text, &resolved_url, &opts.item_pattern, ""),
-        RssSourceMode::Rss => Ok(parse_rss_or_atom_feed(
-            &text,
-            &resolved_url,
-            &opts.item_pattern,
-        )),
+    let mut res = match opts.mode {
+        RssSourceMode::Html => parse_html_feed(&text, &resolved_url, &opts.item_pattern, "")?,
+        RssSourceMode::Rss => parse_rss_or_atom_feed(&text, &resolved_url, &opts.item_pattern),
+    };
+    if opts.mode == RssSourceMode::Rss && !res.items.is_empty() {
+        let author_map = fetch_origin_author_map(
+            &res.resolved_url,
+            &referer,
+            &opts.cookies,
+            &opts.user_agent,
+            cancel,
+        )
+        .await;
+        enrich_items_with_author_map(&mut res.items, &author_map);
     }
+    Ok(res)
 }
 
 pub fn extract_media_from_detail_html(html: &str, page_url: &str) -> String {
@@ -1009,4 +1170,54 @@ pub async fn resolve_rss_item_media(
         title: item.title.clone(),
         referer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_search_index_author_map_and_enrich() {
+        let json = r#"[
+            ["6af85004e44c0ad8db0529fd", "母狗女儿饥渴求插", "UU睡不着", ["调教"], "25:06", ""],
+            [313556, "【粉丝爆操】面基金主粉丝", "UU睡不着", ["萝莉"], "39:50", ""],
+            {"id": "36281", "nickname": "UU睡不着"}
+        ]"#;
+        let map = parse_search_index_author_map(json);
+        assert_eq!(map.len(), 3);
+        assert_eq!(
+            map.get("6af85004e44c0ad8db0529fd").map(String::as_str),
+            Some("UU睡不着")
+        );
+        assert_eq!(map.get("313556").map(String::as_str), Some("UU睡不着"));
+        assert_eq!(map.get("36281").map(String::as_str), Some("UU睡不着"));
+
+        let mut items = vec![
+            ParsedFeedItem {
+                guid: "https://example.com/v/6af85004e44c0ad8db0529fd/".to_string(),
+                title: "母狗女儿饥渴求插".to_string(),
+                link: "https://example.com/v/6af85004e44c0ad8db0529fd/".to_string(),
+                enclosure_url: String::new(),
+                enclosure_length: 0,
+                pub_date: 0,
+                pub_date_text: String::new(),
+                tags: vec![],
+                authors: vec![],
+            },
+            ParsedFeedItem {
+                guid: "https://example.com/v/313556/".to_string(),
+                title: "【粉丝爆操】面基金主粉丝".to_string(),
+                link: "https://example.com/v/313556/".to_string(),
+                enclosure_url: String::new(),
+                enclosure_length: 0,
+                pub_date: 0,
+                pub_date_text: String::new(),
+                tags: vec![],
+                authors: vec!["UU睡不着".to_string()],
+            },
+        ];
+        enrich_items_with_author_map(&mut items, &map);
+        assert_eq!(items[0].authors, vec!["UU睡不着".to_string()]);
+        assert_eq!(items[1].authors, vec!["UU睡不着".to_string()]);
+    }
 }

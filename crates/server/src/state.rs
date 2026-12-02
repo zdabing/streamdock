@@ -224,6 +224,9 @@ pub struct MutableState {
     pub scrape_cfg: ScrapeConfig,
     pub task_order: Vec<String>,
     pub tasks: HashMap<String, TaskItem>,
+    pub dirty_tasks: HashSet<String>,
+    pub deleted_tasks: HashSet<String>,
+    pub task_order_dirty: bool,
     pub runs: HashMap<String, RunHandle>,
     pub next_run_id: u64,
     pub scrape_job: Option<ScrapeJobRuntime>,
@@ -254,13 +257,29 @@ impl MutableState {
         let key = item.url.clone();
         if !self.tasks.contains_key(&key) {
             self.task_order.push(key.clone());
+            self.task_order_dirty = true;
         }
+        self.deleted_tasks.remove(&key);
+        self.dirty_tasks.insert(key.clone());
         self.tasks.insert(key, item);
     }
 
     pub fn remove_task(&mut self, url: &str) -> Option<TaskItem> {
         self.task_order.retain(|k| k != url);
-        self.tasks.remove(url)
+        let removed = self.tasks.remove(url);
+        if removed.is_some() {
+            self.dirty_tasks.remove(url);
+            self.deleted_tasks.insert(url.to_string());
+            self.task_order_dirty = true;
+        }
+        removed
+    }
+
+    pub fn get_task_mut(&mut self, url: &str) -> Option<&mut TaskItem> {
+        if self.tasks.contains_key(url) {
+            self.dirty_tasks.insert(url.to_string());
+        }
+        self.tasks.get_mut(url)
     }
 }
 
@@ -425,6 +444,9 @@ impl ServerState {
                     scrape_cfg,
                     task_order,
                     tasks,
+                    dirty_tasks: HashSet::new(),
+                    deleted_tasks: HashSet::new(),
+                    task_order_dirty: false,
                     runs: HashMap::new(),
                     next_run_id: 1,
                     scrape_job,
@@ -513,8 +535,65 @@ impl ServerState {
 
     pub async fn flush_tasks(&self) -> CoreResult<()> {
         let _guard = self.persist_tasks_lock.lock().await;
-        let snapshot = self.inner.lock().unwrap().ordered_tasks_vec();
-        self.store.replace_all_tasks(&snapshot)
+        let (upserts, deletes, order_updates) = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.dirty_tasks.is_empty()
+                && guard.deleted_tasks.is_empty()
+                && !guard.task_order_dirty
+            {
+                return Ok(());
+            }
+            let pos_map: HashMap<String, i64> = guard
+                .task_order
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i as i64))
+                .collect();
+            let dirty = std::mem::take(&mut guard.dirty_tasks);
+            let mut upserts = Vec::with_capacity(dirty.len());
+            for url in dirty {
+                if let Some(item) = guard.tasks.get(&url) {
+                    let pos = pos_map.get(&url).copied().unwrap_or(0);
+                    upserts.push((pos, item.clone()));
+                }
+            }
+            let deletes: Vec<String> = guard.deleted_tasks.drain().collect();
+            let order_dirty = std::mem::take(&mut guard.task_order_dirty);
+            let order_updates = if order_dirty {
+                Some(
+                    guard
+                        .task_order
+                        .iter()
+                        .enumerate()
+                        .map(|(i, u)| (u.clone(), i as i64))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            (upserts, deletes, order_updates)
+        };
+        if let Err(err) =
+            self.store
+                .apply_task_changes(&upserts, &deletes, order_updates.as_deref())
+        {
+            let mut guard = self.inner.lock().unwrap();
+            for (_, item) in upserts {
+                if guard.tasks.contains_key(&item.url) {
+                    guard.dirty_tasks.insert(item.url);
+                }
+            }
+            for url in deletes {
+                if !guard.tasks.contains_key(&url) {
+                    guard.deleted_tasks.insert(url);
+                }
+            }
+            if order_updates.is_some() {
+                guard.task_order_dirty = true;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn schedule_tasks_save(self: &Arc<Self>, immediate: bool) {
@@ -530,7 +609,7 @@ impl ServerState {
         if !self.tasks_save_scheduled.swap(true, Ordering::AcqRel) {
             let this = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(2500)).await;
                 this.tasks_save_scheduled.store(false, Ordering::Release);
                 if let Err(err) = this.flush_tasks().await {
                     error!("任务保存失败: {err}");
@@ -875,7 +954,7 @@ impl ServerState {
                     if guard.runs.contains_key(&url) {
                         continue;
                     }
-                    let Some(item) = guard.tasks.get_mut(&url) else {
+                    let Some(item) = guard.get_task_mut(&url) else {
                         continue;
                     };
                     if item.status != TaskStatus::Pending {
@@ -947,7 +1026,7 @@ impl ServerState {
         let task_url = item.url.clone();
         if item.browser_capture.unwrap_or(false) {
             let mut guard = self.inner.lock().unwrap();
-            if let Some(t) = guard.tasks.get_mut(&task_url) {
+            if let Some(t) = guard.get_task_mut(&task_url) {
                 t.status = TaskStatus::Error;
                 t.stats.errmsg = Some("浏览器保存已移除，请提交网页或媒体链接重新下载".to_string());
                 t.stats.end_time = Some(now_ms());
@@ -961,7 +1040,7 @@ impl ServerState {
             Ok(h) => h,
             Err(err) => {
                 let mut guard = self.inner.lock().unwrap();
-                if let Some(t) = guard.tasks.get_mut(&task_url) {
+                if let Some(t) = guard.get_task_mut(&task_url) {
                     t.status = TaskStatus::Error;
                     t.stats.errmsg = Some(err.to_string());
                     t.stats.end_time = Some(now_ms());
@@ -987,7 +1066,7 @@ impl ServerState {
                     .is_some_and(|r| r.run_id == run_id)
                 {
                     false
-                } else if let Some(t) = guard.tasks.get_mut(&url_prog) {
+                } else if let Some(t) = guard.get_task_mut(&url_prog) {
                     merge_download_stats(&mut t.stats, &patch);
                     true
                 } else {
@@ -1019,7 +1098,7 @@ impl ServerState {
                         .is_some_and(|r| r.run_id == run_id)
                     {
                         false
-                    } else if let Some(t) = guard.tasks.get_mut(&url_merge) {
+                    } else if let Some(t) = guard.get_task_mut(&url_merge) {
                         t.stats.phase = Some(TaskPhase::Merging);
                         t.stats.merge_progress = Some(pct);
                         t.stats.merge_message = Some(msg);
@@ -1061,7 +1140,7 @@ impl ServerState {
                     .get(&task_url)
                     .is_some_and(|r| r.run_id == run_id);
                 if still_owns {
-                    if let Some(t) = guard.tasks.get_mut(&task_url) {
+                    if let Some(t) = guard.get_task_mut(&task_url) {
                         if let Some(ref mut topts) = t.options {
                             topts.retry_failed_only = None;
                         }
@@ -1110,7 +1189,7 @@ impl ServerState {
                     .get(&task_url)
                     .is_some_and(|r| r.run_id == run_id);
                 if still_owns {
-                    if let Some(t) = guard.tasks.get_mut(&task_url) {
+                    if let Some(t) = guard.get_task_mut(&task_url) {
                         if let Some(ref mut topts) = t.options {
                             topts.retry_failed_only = None;
                         }
@@ -1150,7 +1229,7 @@ impl ServerState {
     ) -> CoreResult<TaskItem> {
         let (req, ffmpeg_path) = {
             let mut guard = self.inner.lock().unwrap();
-            let Some(t) = guard.tasks.get_mut(task_url) else {
+            let Some(t) = guard.get_task_mut(task_url) else {
                 return Err(CoreError::msg("任务不存在或尚未下载完成"));
             };
             let local_video = match (&t.status, &t.stats.local_video) {
@@ -1218,7 +1297,7 @@ impl ServerState {
         let mut scrape_succeeded = false;
         let updated = {
             let mut guard = self.inner.lock().unwrap();
-            let Some(t) = guard.tasks.get_mut(task_url) else {
+            let Some(t) = guard.get_task_mut(task_url) else {
                 return Err(CoreError::msg("任务已被移除"));
             };
             match scrape_res {
@@ -1290,7 +1369,7 @@ impl ServerState {
                 if !should_pause {
                     continue;
                 }
-                if let Some(t) = guard.tasks.get_mut(&url) {
+                if let Some(t) = guard.get_task_mut(&url) {
                     t.status = TaskStatus::Pause;
                     t.stats.speed = Some(0.0);
                     t.stats.speed_desc = Some(String::new());

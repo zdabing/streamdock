@@ -175,6 +175,79 @@ fn push_author_candidate(
     }
 }
 
+async fn enrich_rss_items_from_origin_index(
+    sources: &[RssSource],
+    items: &mut [RssFeedItem],
+    cancel: &CancellationToken,
+) {
+    if items.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    let source_by_id: HashMap<&str, &RssSource> = sources
+        .iter()
+        .filter(|s| s.enabled && s.mode == crate::contract::RssSourceMode::Rss)
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    if source_by_id.is_empty() {
+        return;
+    }
+
+    let mut present_ids: Vec<&str> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for item in items.iter() {
+        if source_by_id.contains_key(item.source_id.as_str())
+            && seen_ids.insert(item.source_id.as_str())
+        {
+            present_ids.push(item.source_id.as_str());
+        }
+    }
+    if present_ids.is_empty() {
+        return;
+    }
+
+    let mut origin_maps: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for sid in present_ids {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some(src) = source_by_id.get(sid) else {
+            continue;
+        };
+        let map = crate::rss_parser::fetch_origin_author_map(
+            &src.url,
+            &src.referer,
+            &src.cookies,
+            &src.user_agent,
+            cancel,
+        )
+        .await;
+        if !map.is_empty() {
+            origin_maps.insert(sid.to_string(), map);
+        }
+    }
+
+    if origin_maps.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        let Some(author_map) = origin_maps.get(&item.source_id) else {
+            continue;
+        };
+        let mut pid = extract_path_id(&item.link).to_ascii_lowercase();
+        if pid.is_empty() {
+            pid = extract_path_id(&item.guid).to_ascii_lowercase();
+        }
+        if pid.is_empty() {
+            continue;
+        }
+        if let Some(author) = author_map.get(&pid) {
+            if !item.authors.iter().any(|a| a.eq_ignore_ascii_case(author)) {
+                item.authors.insert(0, author.clone());
+            }
+        }
+    }
+}
+
 pub async fn search_authors_async(
     store: &Store,
     sources: &[RssSource],
@@ -189,7 +262,7 @@ pub async fn search_authors_async(
         .map(|s| (s.id.clone(), s.name.clone()))
         .collect();
 
-    let (rss_items, scrape_cfg) = {
+    let (mut rss_items, scrape_cfg) = {
         let items = store.load_all_rss_items(&[])?;
         let server_cfg = store.load_server_config(&EnvConfigDefaults::default()).ok();
         let fallback_dir = server_cfg
@@ -199,6 +272,7 @@ pub async fn search_authors_async(
         let sc = store.load_scrape_config(fallback_dir).ok();
         (items, sc)
     };
+    enrich_rss_items_from_origin_index(sources, &mut rss_items, &cancel).await;
 
     let mut map: HashMap<String, AuthorAgg> = HashMap::new();
 
@@ -284,7 +358,19 @@ pub async fn search_authors_async(
                         load_rss_catalog(&src.url, Some(store.cache_dir()), false, &cancel).await
                     {
                         for it in &catalog.items {
-                            let actors = extract_actors_from_text(&it.title);
+                            let mut actors: Vec<String> = Vec::new();
+                            let mut seen_a = HashSet::new();
+                            for a in it
+                                .authors
+                                .iter()
+                                .cloned()
+                                .chain(extract_actors_from_text(&it.title))
+                            {
+                                let k = norm_text(&a);
+                                if k.chars().count() >= 2 && seen_a.insert(k) {
+                                    actors.push(a);
+                                }
+                            }
                             let mut hit_named = false;
                             for actor in actors {
                                 if q.is_empty() || norm_text(&actor).contains(&q) {
@@ -1130,6 +1216,7 @@ pub async fn audit_subscription_async(
     }
 
     let mut all_items = rss_items;
+    enrich_rss_items_from_origin_index(sources, &mut all_items, &cancel).await;
     let covered_rss_urls: HashSet<String> = sources
         .iter()
         .filter(|s| s.enabled)
@@ -1164,7 +1251,19 @@ pub async fn audit_subscription_async(
                     {
                         push_upstream_label(&src_label);
                         for raw in &catalog.items {
-                            let authors = extract_actors_from_text(&raw.title);
+                            let mut authors: Vec<String> = Vec::new();
+                            let mut seen_a = HashSet::new();
+                            for a in raw
+                                .authors
+                                .iter()
+                                .cloned()
+                                .chain(extract_actors_from_text(&raw.title))
+                            {
+                                let k = norm_text(&a);
+                                if !k.is_empty() && seen_a.insert(k) {
+                                    authors.push(a);
+                                }
+                            }
                             all_items.push(RssFeedItem {
                                 source_id: src.id.clone(),
                                 guid: raw.guid.clone(),
@@ -1384,6 +1483,7 @@ pub async fn audit_subscription_async(
                     page_url: item.link.clone(),
                     pub_date: item.pub_date_text.clone(),
                     tags: item.tags.clone(),
+                    authors: item.authors.clone(),
                     path_id: extract_path_id(&item.link),
                     compact: norm_item.compact,
                     no_bracket: norm_item.no_bracket,

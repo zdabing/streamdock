@@ -28,6 +28,8 @@ pub struct RawRssCatalogItem {
     pub page_url: String,
     pub pub_date: String,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,7 @@ pub struct IndexedCatalogItem {
     pub page_url: String,
     pub pub_date: String,
     pub tags: Vec<String>,
+    pub authors: Vec<String>,
     pub path_id: String,
     pub compact: String,
     pub no_bracket: String,
@@ -67,6 +70,8 @@ struct DiskRssCatalog {
     fetched_at: i64,
     feed_title: String,
     raw_items: Vec<RawRssCatalogItem>,
+    #[serde(default)]
+    schema_version: u8,
 }
 
 fn build_bigrams(text: &str) -> HashSet<String> {
@@ -188,6 +193,7 @@ fn index_catalog_items(
             page_url: raw.page_url,
             pub_date: raw.pub_date,
             tags: raw.tags,
+            authors: raw.authors,
             path_id,
             compact: norm.compact,
             no_bracket: norm.no_bracket,
@@ -273,9 +279,33 @@ pub fn parse_rss_catalog_xml(xml: &str, rss_url: &str) -> (String, Vec<RawRssCat
             page_url,
             pub_date,
             tags: split_tag_list(&description),
+            authors: extract_actors_from_text(block),
         });
     }
     (feed_title, raw_items)
+}
+
+fn enrich_raw_catalog_authors(
+    raw_items: &mut [RawRssCatalogItem],
+    author_map: &HashMap<String, String>,
+) {
+    if author_map.is_empty() {
+        return;
+    }
+    for raw in raw_items {
+        let mut pid = extract_path_id(&raw.page_url).to_ascii_lowercase();
+        if pid.is_empty() {
+            pid = extract_path_id(&raw.guid).to_ascii_lowercase();
+        }
+        if pid.is_empty() {
+            continue;
+        }
+        if let Some(author) = author_map.get(&pid) {
+            if !raw.authors.iter().any(|a| a.eq_ignore_ascii_case(author)) {
+                raw.authors.insert(0, author.clone());
+            }
+        }
+    }
 }
 
 pub fn build_rss_catalog(
@@ -350,9 +380,34 @@ pub async fn load_rss_catalog(
         if !refresh_rss {
             if let Some(ref dp) = disk_path {
                 if let Ok(raw) = tokio::fs::read_to_string(dp).await {
-                    if let Ok(saved) = serde_json::from_str::<DiskRssCatalog>(&raw) {
+                    if let Ok(mut saved) = serde_json::from_str::<DiskRssCatalog>(&raw) {
                         if chrono::Utc::now().timestamp_millis() - saved.fetched_at < CATALOG_TTL_MS
                         {
+                            if saved.schema_version < 2 {
+                                let author_map = crate::rss_parser::fetch_origin_author_map(
+                                    &href,
+                                    "",
+                                    "",
+                                    DEFAULT_SCRAPER_UA,
+                                    cancel,
+                                )
+                                .await;
+                                enrich_raw_catalog_authors(&mut saved.raw_items, &author_map);
+                                if !cancel.is_cancelled() {
+                                    let upgraded = DiskRssCatalog {
+                                        fetched_at: saved.fetched_at,
+                                        feed_title: saved.feed_title.clone(),
+                                        raw_items: saved.raw_items.clone(),
+                                        schema_version: 2,
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&upgraded) {
+                                        let tmp = dp.with_extension("json.tmp");
+                                        if tokio::fs::write(&tmp, json.as_bytes()).await.is_ok() {
+                                            let _ = tokio::fs::rename(&tmp, dp).await;
+                                        }
+                                    }
+                                }
+                            }
                             let cat = Arc::new(index_catalog_items(
                                 &href,
                                 if saved.feed_title.is_empty() {
@@ -395,7 +450,18 @@ pub async fn load_rss_catalog(
             }
             t = resp.text() => t?,
         };
-        let (feed_title, raw_items) = parse_rss_catalog_xml(&xml, &href);
+        let (feed_title, mut raw_items) = parse_rss_catalog_xml(&xml, &href);
+        if !raw_items.is_empty() {
+            let author_map = crate::rss_parser::fetch_origin_author_map(
+                &href,
+                "",
+                "",
+                DEFAULT_SCRAPER_UA,
+                cancel,
+            )
+            .await;
+            enrich_raw_catalog_authors(&mut raw_items, &author_map);
+        }
         let fetched_at = chrono::Utc::now().timestamp_millis();
 
         if let Some(ref dp) = disk_path {
@@ -403,6 +469,7 @@ pub async fn load_rss_catalog(
                 fetched_at,
                 feed_title: feed_title.clone(),
                 raw_items: raw_items.clone(),
+                schema_version: 2,
             };
             if let Ok(json) = serde_json::to_string(&disk) {
                 if let Some(p) = dp.parent() {
@@ -564,7 +631,7 @@ pub fn match_title_against_catalog(
                 source_id: None,
                 source_name: None,
                 source_type: Some(ScrapeSourceType::Rss),
-                actors: None,
+                actors: (!item.authors.is_empty()).then(|| item.authors.clone()),
                 studio: None,
                 cover_url: None,
                 referer: None,
@@ -954,6 +1021,7 @@ pub fn score_wordpress_item(filename: &str, item: &WpPostItem) -> u32 {
         page_url: item.page_url.clone(),
         pub_date: item.pub_date.clone(),
         tags: item.tags.clone(),
+        authors: item.actors.clone(),
         path_id: extract_path_id(&item.page_url),
         compact: item.norm.compact.clone(),
         no_bracket: item.norm.no_bracket.clone(),

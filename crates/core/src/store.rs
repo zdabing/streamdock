@@ -665,6 +665,17 @@ fn rss_status_str(st: RssItemStatus) -> &'static str {
     }
 }
 
+fn build_rss_item_index_texts(it: &RssFeedItem) -> (String, String) {
+    let tags_text = it.tags.join(" ");
+    let authors_text = it.authors.join(" ");
+    let search_text = format!(
+        "{} {} {} {} {}",
+        it.title, it.link, tags_text, authors_text, it.episode_key
+    )
+    .to_lowercase();
+    (tags_text, search_text)
+}
+
 fn task_status_str(st: TaskStatus) -> &'static str {
     match st {
         TaskStatus::Pause => "pause",
@@ -690,6 +701,9 @@ impl Store {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA wal_autocheckpoint = 2000;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
 
@@ -1159,6 +1173,52 @@ impl Store {
         Ok(())
     }
 
+    /// 增量同步任务变更：仅对脏任务执行 UPSERT、删去已移除任务，必要时更新顺序。
+    pub fn apply_task_changes(
+        &self,
+        upserts: &[(i64, TaskItem)],
+        deletes: &[String],
+        order_updates: Option<&[(String, i64)]>,
+    ) -> CoreResult<()> {
+        if upserts.is_empty() && deletes.is_empty() && order_updates.is_none() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if !deletes.is_empty() {
+            let mut del_stmt = tx.prepare("DELETE FROM tasks WHERE url = ?1")?;
+            for url in deletes {
+                del_stmt.execute(params![url])?;
+            }
+        }
+        if !upserts.is_empty() {
+            let mut upsert_stmt = tx.prepare(
+                "INSERT INTO tasks(url, position, status, start_time, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(url) DO UPDATE SET
+                     position = excluded.position,
+                     status = excluded.status,
+                     start_time = excluded.start_time,
+                     payload_json = excluded.payload_json",
+            )?;
+            for (pos, item) in upserts {
+                let st = task_status_str(item.status);
+                let start_time = item.stats.start_time.unwrap_or(0);
+                let json = serde_json::to_string(item)?;
+                upsert_stmt.execute(params![item.url, pos, st, start_time, json])?;
+            }
+        }
+        if let Some(orders) = order_updates {
+            let mut ord_stmt =
+                tx.prepare("UPDATE tasks SET position = ?1 WHERE url = ?2 AND position != ?1")?;
+            for (url, pos) in orders {
+                ord_stmt.execute(params![pos, url])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_rss_sources(&self) -> CoreResult<Vec<RssSource>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt =
@@ -1216,13 +1276,7 @@ impl Store {
                 "INSERT INTO rss_items(source_id, guid, title, link, tags_text, episode_key, search_text, status, pub_date, fetched_at, position, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for (pos, it) in items.iter().enumerate() {
-                let tags_text = it.tags.join(" ");
-                let authors_text = it.authors.join(" ");
-                let search_text = format!(
-                    "{} {} {} {} {}",
-                    it.title, it.link, tags_text, authors_text, it.episode_key
-                )
-                .to_lowercase();
+                let (tags_text, search_text) = build_rss_item_index_texts(it);
                 let json = serde_json::to_string(it)?;
                 stmt.execute(params![
                     source_id,
@@ -1242,6 +1296,184 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn load_rss_items_with_positions(
+        &self,
+        source_id: &str,
+    ) -> CoreResult<Vec<(i64, RssFeedItem)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT position, payload_json FROM rss_items WHERE source_id = ?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pos, raw) = row?;
+            if let Ok(item) = serde_json::from_str::<RssFeedItem>(&raw) {
+                out.push((pos, item));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_rss_item(&self, source_id: &str, guid: &str) -> CoreResult<Option<RssFeedItem>> {
+        let conn = self.conn.lock().unwrap();
+        let raw_opt = conn
+            .query_row(
+                "SELECT payload_json FROM rss_items WHERE source_id = ?1 AND guid = ?2",
+                params![source_id, guid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(raw_opt.and_then(|raw| serde_json::from_str::<RssFeedItem>(&raw).ok()))
+    }
+
+    pub fn load_rss_items_by_guids(
+        &self,
+        source_id: &str,
+        guids: &[String],
+    ) -> CoreResult<Vec<RssFeedItem>> {
+        if guids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM rss_items WHERE source_id = ?1 AND guid = ?2")?;
+        let mut out = Vec::with_capacity(guids.len());
+        let mut seen = std::collections::HashSet::with_capacity(guids.len());
+        for g in guids {
+            if !seen.insert(g.as_str()) {
+                continue;
+            }
+            if let Some(raw) = stmt
+                .query_row(params![source_id, g], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                if let Ok(item) = serde_json::from_str::<RssFeedItem>(&raw) {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_rss_items_by_status(
+        &self,
+        source_id: &str,
+        status: &str,
+    ) -> CoreResult<Vec<RssFeedItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM rss_items WHERE source_id = ?1 AND status = ?2 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, status], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(item) = serde_json::from_str::<RssFeedItem>(&row?) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rss_items_with_positions(
+        &self,
+        source_id: &str,
+        items: &[(i64, &RssFeedItem)],
+    ) -> CoreResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO rss_items(source_id, guid, title, link, tags_text, episode_key, search_text, status, pub_date, fetched_at, position, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(source_id, guid) DO UPDATE SET
+                     title = excluded.title,
+                     link = excluded.link,
+                     tags_text = excluded.tags_text,
+                     episode_key = excluded.episode_key,
+                     search_text = excluded.search_text,
+                     status = excluded.status,
+                     pub_date = excluded.pub_date,
+                     fetched_at = excluded.fetched_at,
+                     position = excluded.position,
+                     payload_json = excluded.payload_json",
+            )?;
+            for (pos, it) in items {
+                let (tags_text, search_text) = build_rss_item_index_texts(it);
+                let json = serde_json::to_string(it)?;
+                stmt.execute(params![
+                    source_id,
+                    it.guid,
+                    it.title,
+                    it.link,
+                    tags_text,
+                    it.episode_key,
+                    search_text,
+                    rss_status_str(it.status),
+                    it.pub_date,
+                    it.fetched_at,
+                    *pos,
+                    json
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(items.len())
+    }
+
+    pub fn update_rss_items_by_guid(
+        &self,
+        source_id: &str,
+        items: &[RssFeedItem],
+    ) -> CoreResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE rss_items
+                 SET title = ?3,
+                     link = ?4,
+                     tags_text = ?5,
+                     episode_key = ?6,
+                     search_text = ?7,
+                     status = ?8,
+                     pub_date = ?9,
+                     fetched_at = ?10,
+                     payload_json = ?11
+                 WHERE source_id = ?1 AND guid = ?2",
+            )?;
+            for it in items {
+                let (tags_text, search_text) = build_rss_item_index_texts(it);
+                let json = serde_json::to_string(it)?;
+                let n = stmt.execute(params![
+                    source_id,
+                    it.guid,
+                    it.title,
+                    it.link,
+                    tags_text,
+                    it.episode_key,
+                    search_text,
+                    rss_status_str(it.status),
+                    it.pub_date,
+                    it.fetched_at,
+                    json
+                ])?;
+                changed += n;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn compute_rss_counts(&self, source_id: &str) -> CoreResult<RssItemCounts> {
@@ -1782,4 +2014,173 @@ pub fn validate_server_config_update(
         }
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        DownloadStats, RssSourceMode, ScrapeFolderTemplate, ScrapeMode, ScrapePosterCrop,
+        ScrapeTransferMode,
+    };
+
+    fn make_test_task(url: &str, status: TaskStatus) -> TaskItem {
+        TaskItem {
+            stats: DownloadStats::default(),
+            url: url.to_string(),
+            status,
+            browser_capture: None,
+            browser_source: None,
+            cache_dir: None,
+            options: None,
+            dl_options: None,
+            scrape_meta: None,
+            scrape_status: None,
+            scrape_message: None,
+            nfo_path: None,
+            poster_path: None,
+        }
+    }
+
+    fn make_test_rss_source(id: &str) -> RssSource {
+        RssSource {
+            id: id.to_string(),
+            name: "测试订阅".to_string(),
+            mode: RssSourceMode::Rss,
+            url: "https://example.com/rss.xml".to_string(),
+            enabled: true,
+            auto_download: false,
+            interval_minutes: 60,
+            max_per_fetch: 20,
+            item_pattern: String::new(),
+            include_pattern: String::new(),
+            exclude_pattern: String::new(),
+            use_regex: false,
+            smart_episode: false,
+            size_min_bytes: 0,
+            size_max_bytes: 0,
+            save_dir: String::new(),
+            referer: String::new(),
+            cookies: String::new(),
+            user_agent: String::new(),
+            auto_scrape: true,
+            scrape_mode: ScrapeMode::Organize,
+            scrape_output_dir: String::new(),
+            scrape_transfer_mode: ScrapeTransferMode::Move,
+            scrape_folder_template: ScrapeFolderTemplate::ActorTitle,
+            scrape_poster_crop: ScrapePosterCrop::Center,
+            scrape_download_images: true,
+            last_fetch_at: 0,
+            last_success_at: 0,
+            last_error: String::new(),
+            fail_count: 0,
+            seeded: true,
+            position: 1,
+            total_count: 0,
+            unread_count: 0,
+        }
+    }
+
+    #[test]
+    fn test_apply_task_changes_incremental() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), &EnvConfigDefaults::default()).unwrap();
+
+        let t1 = make_test_task("https://example.com/1.m3u8", TaskStatus::Pending);
+        let t2 = make_test_task("https://example.com/2.m3u8", TaskStatus::Pending);
+        let t3 = make_test_task("https://example.com/3.m3u8", TaskStatus::Pending);
+        store
+            .apply_task_changes(&[(0, t1), (1, t2), (2, t3)], &[], None)
+            .unwrap();
+
+        let mut t1_updated = make_test_task("https://example.com/1.m3u8", TaskStatus::Done);
+        t1_updated.stats.progress = Some(100.0);
+        store
+            .apply_task_changes(
+                &[(0, t1_updated)],
+                &["https://example.com/2.m3u8".to_string()],
+                Some(&[
+                    ("https://example.com/1.m3u8".to_string(), 0),
+                    ("https://example.com/3.m3u8".to_string(), 1),
+                ]),
+            )
+            .unwrap();
+
+        let ordered = store.load_tasks_ordered().unwrap();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].url, "https://example.com/1.m3u8");
+        assert_eq!(ordered[0].status, TaskStatus::Done);
+        assert_eq!(ordered[0].stats.progress, Some(100.0));
+        assert_eq!(ordered[1].url, "https://example.com/3.m3u8");
+        assert_eq!(ordered[1].status, TaskStatus::Pause);
+    }
+
+    #[test]
+    fn test_rss_items_incremental_upsert_and_author_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), &EnvConfigDefaults::default()).unwrap();
+        let src = make_test_rss_source("rss-inc");
+        store.save_rss_source(&src).unwrap();
+
+        let item1 = RssFeedItem {
+            source_id: "rss-inc".into(),
+            guid: "g1".into(),
+            title: "作品一".into(),
+            link: "https://example.com/v/6af85004e44c0ad8db0529fd/".into(),
+            status: RssItemStatus::New,
+            pub_date: 100,
+            ..Default::default()
+        };
+        let item2 = RssFeedItem {
+            source_id: "rss-inc".into(),
+            guid: "g2".into(),
+            title: "作品二".into(),
+            link: "https://example.com/v/200/".into(),
+            status: RssItemStatus::New,
+            pub_date: 200,
+            ..Default::default()
+        };
+        store
+            .upsert_rss_items_with_positions("rss-inc", &[(0, &item1), (1, &item2)])
+            .unwrap();
+
+        let mut item1_enriched = item1.clone();
+        item1_enriched.authors = vec!["UU睡不着".into()];
+        let item3_new = RssFeedItem {
+            source_id: "rss-inc".into(),
+            guid: "g3".into(),
+            title: "新作品三".into(),
+            link: "https://example.com/v/313556/".into(),
+            authors: vec!["UU睡不着".into()],
+            status: RssItemStatus::New,
+            pub_date: 300,
+            ..Default::default()
+        };
+        store
+            .upsert_rss_items_with_positions("rss-inc", &[(0, &item1_enriched), (-1, &item3_new)])
+            .unwrap();
+
+        let page = store
+            .query_rss_items("rss-inc", "all", "UU睡不着", false, 1, 20)
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].guid, "g3");
+        assert_eq!(page.items[1].guid, "g1");
+
+        let mut item2_ignored = item2.clone();
+        item2_ignored.status = RssItemStatus::Ignored;
+        let changed = store
+            .update_rss_items_by_guid("rss-inc", &[item2_ignored])
+            .unwrap();
+        assert_eq!(changed, 1);
+
+        let new_items = store.load_rss_items_by_status("rss-inc", "new").unwrap();
+        assert_eq!(new_items.len(), 2);
+        let picked = store
+            .load_rss_items_by_guids("rss-inc", &["g2".into(), "g1".into()])
+            .unwrap();
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].status, RssItemStatus::Ignored);
+        assert_eq!(picked[1].authors, vec!["UU睡不着".to_string()]);
+    }
 }

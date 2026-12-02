@@ -293,17 +293,13 @@ impl RssSubscriptionService {
             normalize_rss_source_input(&parsed_input, Some(&existing), existing.position)?;
 
         if !existing.auto_download && next.auto_download {
-            let mut items = self.store.load_rss_items(key)?;
-            let mut changed = false;
+            let mut items = self.store.load_rss_items_by_status(key, "new")?;
             for it in &mut items {
-                if it.status == RssItemStatus::New {
-                    it.status = RssItemStatus::SeedSkipped;
-                    it.reason = RssRejectReason::SeedSkipped;
-                    changed = true;
-                }
+                it.status = RssItemStatus::SeedSkipped;
+                it.reason = RssRejectReason::SeedSkipped;
             }
-            if changed {
-                self.store.replace_rss_items(key, &items)?;
+            if !items.is_empty() {
+                self.store.update_rss_items_by_guid(key, &items)?;
             }
             next.seeded = true;
         }
@@ -417,16 +413,14 @@ impl RssSubscriptionService {
             source.auto_scrape = auto_scrape;
         }
 
-        let mut items = self.store.load_rss_items(&source.id)?;
-        let Some(pos) = items.iter().position(|it| it.guid == guid) else {
-            return Err(CoreError::msg("未找到对应的订阅条目"));
-        };
-        let mut target = items[pos].clone();
+        let mut target = self
+            .store
+            .get_rss_item(&source.id, guid)?
+            .ok_or_else(|| CoreError::msg("未找到对应的订阅条目"))?;
         let outcome = self
             .dispatch_download(&source, &mut target, &cancel)
             .await?;
-        items[pos] = target;
-        self.store.replace_rss_items(&source.id, &items)?;
+        self.store.update_rss_items_by_guid(&source.id, &[target])?;
         let counts = self.store.compute_rss_counts(&source.id)?;
         {
             let mut map = self.sources.lock().await;
@@ -594,18 +588,26 @@ impl RssSubscriptionService {
                 return Err(CoreError::msg("订阅源已被删除"));
             }
 
-            let existing_items = self.store.load_rss_items(id)?;
-            let mut existing_by_guid: HashMap<String, RssFeedItem> = existing_items
-                .into_iter()
-                .map(|it| (it.guid.clone(), it))
-                .collect();
+            let existing_rows = self.store.load_rss_items_with_positions(id)?;
+            let min_existing_pos: i64 =
+                existing_rows.iter().map(|(pos, _)| *pos).min().unwrap_or(0);
+            let mut existing_by_guid: HashMap<String, (i64, String, RssFeedItem)> =
+                HashMap::with_capacity(existing_rows.len());
+            for (pos, it) in existing_rows {
+                let raw_json = serde_json::to_string(&it).unwrap_or_default();
+                existing_by_guid.insert(it.guid.clone(), (pos, raw_json, it));
+            }
 
             let mut merged: Vec<RssFeedItem> =
+                Vec::with_capacity(parsed.items.len() + existing_by_guid.len());
+            let mut positions: Vec<i64> =
+                Vec::with_capacity(parsed.items.len() + existing_by_guid.len());
+            let mut orig_jsons: Vec<Option<String>> =
                 Vec::with_capacity(parsed.items.len() + existing_by_guid.len());
             let mut new_indices: Vec<usize> = Vec::new();
 
             for raw in parsed.items {
-                if let Some(mut old) = existing_by_guid.remove(&raw.guid) {
+                if let Some((pos, raw_json, mut old)) = existing_by_guid.remove(&raw.guid) {
                     old.title = raw.title;
                     old.link = raw.link;
                     if !raw.enclosure_url.is_empty() {
@@ -626,6 +628,8 @@ impl RssSubscriptionService {
                     if !raw.authors.is_empty() {
                         old.authors = raw.authors;
                     }
+                    positions.push(pos);
+                    orig_jsons.push(Some(raw_json));
                     merged.push(old);
                 } else {
                     let episode_key = extract_episode_key(&raw.title);
@@ -647,11 +651,20 @@ impl RssSubscriptionService {
                         reason: RssRejectReason::None,
                     };
                     new_indices.push(merged.len());
+                    positions.push(0);
+                    orig_jsons.push(None);
                     merged.push(created);
                 }
             }
 
-            for leftover in existing_by_guid.into_values() {
+            let new_count = new_indices.len() as i64;
+            for (k, &idx) in new_indices.iter().enumerate() {
+                positions[idx] = min_existing_pos - new_count + (k as i64);
+            }
+
+            for (pos, raw_json, leftover) in existing_by_guid.into_values() {
+                positions.push(pos);
+                orig_jsons.push(Some(raw_json));
                 merged.push(leftover);
             }
 
@@ -769,7 +782,16 @@ impl RssSubscriptionService {
                 }
             }
 
-            self.store.replace_rss_items(id, &merged)?;
+            let to_upsert: Vec<(i64, &RssFeedItem)> = merged
+                .iter()
+                .enumerate()
+                .filter(|(idx, item)| match orig_jsons[*idx].as_deref() {
+                    None => true,
+                    Some(prev) => serde_json::to_string(item).ok().as_deref() != Some(prev),
+                })
+                .map(|(idx, item)| (positions[idx], item))
+                .collect();
+            self.store.upsert_rss_items_with_positions(id, &to_upsert)?;
             if !newly_added_guids.is_empty() {
                 let newly_added_items: Vec<RssFeedItem> = merged
                     .iter()
@@ -870,7 +892,7 @@ impl RssSubscriptionService {
             return Err(CoreError::msg("单次最多操作 200 条订阅条目"));
         }
 
-        let mut items = self.store.load_rss_items(key)?;
+        let mut items = self.store.load_rss_items_by_guids(key, guids)?;
         let idx_by_guid: HashMap<String, usize> = items
             .iter()
             .enumerate()
@@ -881,6 +903,7 @@ impl RssSubscriptionService {
         let mut skipped = 0usize;
         let mut updated = 0usize;
         let mut errors: Vec<RssActionErrorItem> = Vec::new();
+        let mut modified_flags = vec![false; items.len()];
 
         match action {
             RssItemAction::Ignore | RssItemAction::MarkNew => {
@@ -893,6 +916,7 @@ impl RssSubscriptionService {
                     if let Some(&idx) = idx_by_guid.get(guid) {
                         items[idx].status = next_status;
                         items[idx].reason = RssRejectReason::None;
+                        modified_flags[idx] = true;
                         updated += 1;
                     }
                 }
@@ -954,6 +978,7 @@ impl RssSubscriptionService {
                     match res {
                         Ok((outcome, updated_item)) => {
                             items[idx] = updated_item;
+                            modified_flags[idx] = true;
                             if outcome == EnqueueOutcome::Queued {
                                 queued += 1;
                             } else {
@@ -973,7 +998,12 @@ impl RssSubscriptionService {
         }
 
         if self.sources.lock().await.contains_key(key) {
-            self.store.replace_rss_items(key, &items)?;
+            let modified_items: Vec<RssFeedItem> = items
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, it)| modified_flags[i].then_some(it))
+                .collect();
+            self.store.update_rss_items_by_guid(key, &modified_items)?;
             self.sync_counters_and_save(key).await?;
             self.notify_change().await;
         }
@@ -991,16 +1021,13 @@ impl RssSubscriptionService {
         if !self.sources.lock().await.contains_key(key) {
             return Err(CoreError::msg("订阅源不存在"));
         }
-        let mut items = self.store.load_rss_items(key)?;
-        let mut updated = 0usize;
+        let mut items = self.store.load_rss_items_by_status(key, "new")?;
         for it in &mut items {
-            if it.status == RssItemStatus::New {
-                it.status = RssItemStatus::Ignored;
-                it.reason = RssRejectReason::None;
-                updated += 1;
-            }
+            it.status = RssItemStatus::Ignored;
+            it.reason = RssRejectReason::None;
         }
-        self.store.replace_rss_items(key, &items)?;
+        let updated = items.len();
+        self.store.update_rss_items_by_guid(key, &items)?;
         let src = self
             .sync_counters_and_save(key)
             .await?
