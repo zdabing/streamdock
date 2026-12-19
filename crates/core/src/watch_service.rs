@@ -1486,6 +1486,7 @@ pub async fn audit_subscription_async(
                     pub_date: item.pub_date_text.clone(),
                     tags: item.tags.clone(),
                     authors: item.authors.clone(),
+                    cover_url: item.cover_url.clone(),
                     path_id: extract_path_id(&item.link),
                     compact: norm_item.compact,
                     no_bracket: norm_item.no_bracket,
