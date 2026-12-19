@@ -283,6 +283,15 @@ impl MutableState {
     }
 }
 
+const COVER_MISS_TTL_MS: i64 = 30 * 60_000;
+
+#[derive(Debug, Clone)]
+pub struct CachedWatchCoverItem {
+    pub link: String,
+    pub cover_url: String,
+    pub referer: String,
+}
+
 pub struct ServerState {
     pub token: String,
     pub cache_dir: PathBuf,
@@ -292,12 +301,111 @@ pub struct ServerState {
     pub rss_service: Arc<RssSubscriptionService>,
     pub ws_tx: broadcast::Sender<Arc<String>>,
     pub shutdown_cancel: CancellationToken,
+    pub cover_fetch_sem: Arc<tokio::sync::Semaphore>,
+    pub cover_miss_cache: std::sync::Mutex<HashMap<String, i64>>,
+    pub watch_cover_items: std::sync::Mutex<HashMap<(String, String), CachedWatchCoverItem>>,
     persist_tasks_lock: Mutex<()>,
     persist_scrape_lock: Mutex<()>,
     tasks_broadcast_scheduled: AtomicBool,
     tasks_save_scheduled: AtomicBool,
     scrape_broadcast_scheduled: AtomicBool,
     scrape_save_scheduled: AtomicBool,
+}
+
+impl ServerState {
+    pub fn remember_watch_cover_items(
+        &self,
+        items: &[streamdock_core::contract::WatchAuditItem],
+    ) {
+        let source_referers: HashMap<String, String> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .scrape_cfg
+                .sources
+                .iter()
+                .map(|src| (src.id.clone(), src.referer.clone()))
+                .collect()
+        };
+        let mut cache = self.watch_cover_items.lock().unwrap();
+        if cache.len() > 3000 {
+            cache.clear();
+        }
+        for item in items {
+            let key = (item.source_id.clone(), item.guid.clone());
+            let referer = source_referers
+                .get(&item.source_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(existing) = cache.get_mut(&key) {
+                existing.link = item.link.clone();
+                if !item.cover_url.is_empty() {
+                    existing.cover_url = item.cover_url.clone();
+                }
+                if !referer.is_empty() {
+                    existing.referer = referer;
+                }
+            } else {
+                cache.insert(
+                    key,
+                    CachedWatchCoverItem {
+                        link: item.link.clone(),
+                        cover_url: item.cover_url.clone(),
+                        referer,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn get_watch_cover_item(
+        &self,
+        source_id: &str,
+        guid: &str,
+    ) -> Option<CachedWatchCoverItem> {
+        let cache = self.watch_cover_items.lock().unwrap();
+        cache.get(&(source_id.to_string(), guid.to_string())).cloned()
+    }
+
+    pub fn update_watch_cover_url(&self, source_id: &str, guid: &str, cover_url: String) {
+        let mut cache = self.watch_cover_items.lock().unwrap();
+        if let Some(entry) = cache.get_mut(&(source_id.to_string(), guid.to_string())) {
+            entry.cover_url = cover_url;
+        }
+    }
+
+    pub fn is_cover_miss_cached(&self, key: &str) -> bool {
+        let now = now_ms();
+        let mut cache = self.cover_miss_cache.lock().unwrap();
+        if let Some(&ts) = cache.get(key) {
+            if now.saturating_sub(ts) < COVER_MISS_TTL_MS {
+                return true;
+            }
+            cache.remove(key);
+        }
+        false
+    }
+
+    pub fn mark_cover_miss(&self, key: String) {
+        let now = now_ms();
+        let mut cache = self.cover_miss_cache.lock().unwrap();
+        if cache.len() > 5000 {
+            cache.retain(|_, ts| now.saturating_sub(*ts) < COVER_MISS_TTL_MS);
+            if cache.len() > 5000 {
+                cache.clear();
+            }
+        }
+        cache.insert(key, now);
+    }
+
+    pub fn clear_cover_misses_for_source(&self, source_id: &str) {
+        let prefix = format!("{source_id}\0");
+        let mut cache = self.cover_miss_cache.lock().unwrap();
+        cache.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    pub fn clear_all_cover_misses(&self) {
+        self.cover_miss_cache.lock().unwrap().clear();
+    }
 }
 
 #[derive(Clone)]
@@ -458,6 +566,9 @@ impl ServerState {
                 rss_service,
                 ws_tx,
                 shutdown_cancel,
+                cover_fetch_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+                cover_miss_cache: std::sync::Mutex::new(HashMap::new()),
+                watch_cover_items: std::sync::Mutex::new(HashMap::new()),
                 persist_tasks_lock: Mutex::new(()),
                 persist_scrape_lock: Mutex::new(()),
                 tasks_broadcast_scheduled: AtomicBool::new(false),

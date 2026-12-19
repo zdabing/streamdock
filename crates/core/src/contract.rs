@@ -881,6 +881,8 @@ pub struct RssFeedItem {
     #[serde(default)]
     pub authors: Vec<String>,
     #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
     pub fetched_at: i64,
     #[serde(default)]
     pub status: RssItemStatus,
@@ -1114,6 +1116,8 @@ pub struct WatchAuditItem {
     pub pub_date_text: String,
     pub authors: Vec<String>,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub cover_url: String,
     pub episode_key: String,
     pub status: WatchAuditStatus,
     pub match_score: u32,

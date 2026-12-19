@@ -126,6 +126,32 @@ pub struct FormattedOptions {
     pub headers: HeaderMap,
 }
 
+fn truncate_filename_utf8_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(idx) if idx > 0 && name.len() - idx <= 16 => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    };
+    let max_stem_bytes = max_bytes.saturating_sub(ext.len()).max(1);
+    let mut end = 0;
+    for (idx, ch) in stem.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_stem_bytes {
+            break;
+        }
+        end = next;
+    }
+    let trimmed = stem[..end].trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        let hash = md5_hex(name);
+        format!("{}{ext}", &hash[..16])
+    } else {
+        format!("{trimmed}{ext}")
+    }
+}
+
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -237,20 +263,23 @@ pub fn format_options(input: &str, opts: &DownloadExecOptions) -> CoreResult<For
         ""
     };
 
-    let final_filename = if has_known_ext {
-        filename
-    } else if download_type == InputTypeKind::File {
-        format!(
-            "{filename}{}",
-            if usable_remote_ext.is_empty() {
-                ".bin"
-            } else {
-                usable_remote_ext
-            }
-        )
-    } else {
-        format!("{filename}.mp4")
-    };
+    let final_filename = truncate_filename_utf8_bytes(
+        &if has_known_ext {
+            filename
+        } else if download_type == InputTypeKind::File {
+            format!(
+                "{filename}{}",
+                if usable_remote_ext.is_empty() {
+                    ".bin"
+                } else {
+                    usable_remote_ext
+                }
+            )
+        } else {
+            format!("{filename}.mp4")
+        },
+        200,
+    );
 
     let save_dir_raw = opts
         .save_dir
@@ -312,4 +341,19 @@ fn clean_lexically(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_long_utf8_filename_preserving_extension() {
+        let long_cjk = format!("{}.mp4", "中文".repeat(60));
+        assert!(long_cjk.len() > 255);
+        let out = truncate_filename_utf8_bytes(&long_cjk, 200);
+        assert!(out.len() <= 200);
+        assert!(out.ends_with(".mp4"));
+        assert!(out.is_char_boundary(out.len()));
+    }
 }

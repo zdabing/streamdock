@@ -200,6 +200,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/rss/sources/{id}/delete", post(handle_delete_rss_source))
         .route("/rss/sources/{id}/refresh", post(handle_refresh_rss_source))
         .route("/rss/sources/{id}/items", get(handle_query_rss_items))
+        .route("/rss/cover", get(handle_rss_cover))
         .route("/rss/sources/{id}/actions", post(handle_rss_actions))
         .route(
             "/rss/sources/{id}/mark-all-read",
@@ -1293,6 +1294,7 @@ async fn handle_update_rss_source(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let val = parse_body_value(&body)?;
     let updated = state.rss_service.update_source(&id, val).await?;
+    state.clear_cover_misses_for_source(&id);
     Ok(Json(json!({
         "code": 0,
         "message": "订阅源已更新",
@@ -1317,6 +1319,7 @@ async fn handle_refresh_rss_source(
         .rss_service
         .refresh_source(&id, guard.token.clone())
         .await?;
+    state.clear_cover_misses_for_source(&id);
     let extra = if result.auto_queued > 0 {
         format!("，自动加入 {} 个任务", result.auto_queued)
     } else {
@@ -1350,6 +1353,195 @@ async fn handle_query_rss_items(
         .query_items(&id, status, q, sort_oldest, page, page_size)
         .await?;
     Ok(Json(json!({ "code": 0, "data": data })))
+}
+
+fn cover_image_response(bytes: Vec<u8>, mime: &'static str) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp
+}
+
+async fn handle_rss_cover(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<Response, AppError> {
+    let source_id = params
+        .get("sourceId")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let guid = params
+        .get("guid")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if source_id.is_empty() || guid.is_empty() {
+        return Err(AppError::bad_request("缺少 sourceId 或 guid 参数"));
+    }
+
+    let rss_item_opt = state.store.get_rss_item(&source_id, &guid).ok().flatten();
+    let (from_rss_table, mut link, mut cover_url, source_url, source_referer, cookies, user_agent) =
+        if let Some(ref item) = rss_item_opt {
+            let src_opt = state.rss_service.get_source(&source_id).await;
+            let (s_url, s_ref, s_ck, s_ua) = match src_opt {
+                Some(src) => (src.url, src.referer, src.cookies, src.user_agent),
+                None => (String::new(), String::new(), String::new(), String::new()),
+            };
+            (
+                true,
+                item.link.clone(),
+                item.cover_url.clone(),
+                s_url,
+                s_ref,
+                s_ck,
+                s_ua,
+            )
+        } else if let Some(cached) = state.get_watch_cover_item(&source_id, &guid) {
+            (
+                false,
+                cached.link,
+                cached.cover_url,
+                String::new(),
+                cached.referer,
+                String::new(),
+                String::new(),
+            )
+        } else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+
+    let miss_key = format!("{source_id}\0{guid}");
+    let eff_referer = if !source_referer.trim().is_empty() {
+        source_referer.trim().to_string()
+    } else if !link.trim().is_empty() {
+        Url::parse(link.trim())
+            .ok()
+            .map(|u| format!("{}/", u.origin().ascii_serialization()))
+            .unwrap_or_default()
+    } else if !source_url.trim().is_empty() {
+        Url::parse(source_url.trim())
+            .ok()
+            .map(|u| format!("{}/", u.origin().ascii_serialization()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let cred_origin = Url::parse(source_url.trim()).ok().map(|u| u.origin());
+
+    if cover_url.is_empty() {
+        if link.trim().is_empty() || state.is_cover_miss_cached(&miss_key) {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        let permit = tokio::select! {
+            _ = state.shutdown_cancel.cancelled() => {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            p = state.cover_fetch_sem.clone().acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => return Ok(StatusCode::NO_CONTENT.into_response()),
+            }
+        };
+
+        // Re-check in case a concurrent request just resolved it.
+        if from_rss_table {
+            if let Ok(Some(fresh)) = state.store.get_rss_item(&source_id, &guid) {
+                if !fresh.cover_url.is_empty() {
+                    cover_url = fresh.cover_url;
+                } else if !fresh.link.is_empty() {
+                    link = fresh.link;
+                }
+            }
+        } else if let Some(fresh) = state.get_watch_cover_item(&source_id, &guid) {
+            if !fresh.cover_url.is_empty() {
+                cover_url = fresh.cover_url;
+            }
+        }
+
+        if cover_url.is_empty() {
+            let resolved = streamdock_core::rss_parser::resolve_item_cover_url(
+                &link,
+                &eff_referer,
+                &cookies,
+                cred_origin.as_ref(),
+                &user_agent,
+                &state.shutdown_cancel,
+            )
+            .await;
+            drop(permit);
+            match resolved {
+                Ok(url) if !url.is_empty() => {
+                    cover_url = url.clone();
+                    if from_rss_table {
+                        let _ = state
+                            .store
+                            .update_rss_item_cover_url(&source_id, &guid, &url);
+                    } else {
+                        state.update_watch_cover_url(&source_id, &guid, url);
+                    }
+                }
+                _ => {
+                    state.mark_cover_miss(miss_key);
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
+            }
+        } else {
+            drop(permit);
+        }
+    }
+
+    let cache_path = state
+        .cache_dir
+        .join("rss-covers")
+        .join(format!("{}.img", md5_hex(&cover_url)));
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        if !bytes.is_empty() {
+            let mime = streamdock_core::rss_parser::detect_image_mime(&bytes, "");
+            return Ok(cover_image_response(bytes, mime));
+        }
+    }
+
+    if state.is_cover_miss_cached(&miss_key) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    let permit = tokio::select! {
+        _ = state.shutdown_cancel.cancelled() => {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        p = state.cover_fetch_sem.clone().acquire_owned() => match p {
+            Ok(permit) => permit,
+            Err(_) => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    };
+
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        if !bytes.is_empty() {
+            let mime = streamdock_core::rss_parser::detect_image_mime(&bytes, "");
+            return Ok(cover_image_response(bytes, mime));
+        }
+    }
+
+    let fetched = streamdock_core::rss_parser::fetch_cover_image_bytes(
+        &cover_url,
+        &eff_referer,
+        &cookies,
+        cred_origin.as_ref(),
+        &user_agent,
+        &state.shutdown_cancel,
+    )
+    .await;
+    drop(permit);
+
+    match fetched {
+        Ok((bytes, mime)) => {
+            let _ =
+                streamdock_core::scraper::artwork::write_atomic_bytes(&cache_path, &bytes).await;
+            Ok(cover_image_response(bytes, mime))
+        }
+        Err(_) => {
+            state.mark_cover_miss(miss_key);
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+    }
 }
 
 async fn handle_rss_actions(
@@ -1491,6 +1683,7 @@ async fn handle_audit_watch_subscription(
         guard.token.clone(),
     )
     .await?;
+    state.remember_watch_cover_items(&data.items);
     state.broadcast_watch_subscriptions();
     Ok(Json(json!({ "code": 0, "data": data })))
 }
@@ -1599,6 +1792,7 @@ async fn handle_set_config(
         g.cfg = next;
         g.client = client;
     }
+    state.clear_all_cover_misses();
     state.start_next().await;
     Ok(Json(json!({ "code": 0, "message": "设置已保存" })))
 }

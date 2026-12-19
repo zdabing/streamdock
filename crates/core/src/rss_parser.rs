@@ -13,6 +13,8 @@ use url::Url;
 
 pub const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ITEMS_PER_SOURCE: usize = 50_000;
+const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+const COVER_FETCH_TIMEOUT_SECS: u64 = 15;
 const RSS_DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const FETCH_TIMEOUT_SECS: u64 = 25;
 const MAX_REDIRECTS: usize = 5;
@@ -36,6 +38,7 @@ pub struct ParsedFeedItem {
     pub pub_date_text: String,
     pub tags: Vec<String>,
     pub authors: Vec<String>,
+    pub cover_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -102,37 +105,157 @@ pub fn strip_cdata(raw: &str) -> String {
     RX.replace_all(raw, "$1").trim().to_string()
 }
 
-fn extract_xml_tag(block: &str, tag: &str) -> String {
-    let pattern = format!(r"(?is)<{tag}\b[^>]*>([\s\S]*?)</{tag}>");
-    let Ok(rx) = Regex::new(&pattern) else {
-        return String::new();
-    };
-    let Some(caps) = rx.captures(block) else {
-        return String::new();
-    };
-    let inner = &caps[1];
-    if inner.contains("<![CDATA[") {
-        decode_xml_entities(&strip_cdata(inner)).trim().to_string()
-    } else {
-        decode_xml_entities(inner).trim().to_string()
+fn is_xml_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
     }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+pub(crate) fn extract_xml_tag(block: &str, tag: &str) -> String {
+    let bytes = block.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    if tag_bytes.is_empty() || bytes.len() < tag_bytes.len() + 2 {
+        return String::new();
+    }
+    let mut i = 0;
+    while i + tag_bytes.len() + 1 < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            return String::new();
+        };
+        let open_pos = i + rel;
+        let name_start = open_pos + 1;
+        let name_end = name_start + tag_bytes.len();
+        if name_end < bytes.len()
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+            && (bytes[name_end].is_ascii_whitespace()
+                || matches!(bytes[name_end], b'>' | b'/'))
+        {
+            let mut j = name_end;
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return String::new();
+            }
+            let mut back = j;
+            while back > name_end && bytes[back - 1].is_ascii_whitespace() {
+                back -= 1;
+            }
+            if back > name_end && bytes[back - 1] == b'/' {
+                i = j + 1;
+                continue;
+            }
+            let content_start = j + 1;
+            let mut k = content_start;
+            while k < bytes.len() {
+                if bytes[k..].starts_with(b"<![CDATA[") {
+                    if let Some(cd_rel) = find_subslice(&bytes[k + 9..], b"]]>") {
+                        k = k + 9 + cd_rel + 3;
+                        continue;
+                    }
+                    return String::new();
+                }
+                if bytes[k] == b'<'
+                    && k + 2 + tag_bytes.len() < bytes.len()
+                    && bytes[k + 1] == b'/'
+                    && bytes[k + 2..k + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+                {
+                    let mut close_idx = k + 2 + tag_bytes.len();
+                    while close_idx < bytes.len() && bytes[close_idx].is_ascii_whitespace() {
+                        close_idx += 1;
+                    }
+                    if close_idx < bytes.len() && bytes[close_idx] == b'>' {
+                        let inner = &block[content_start..k];
+                        return if inner.contains("<![CDATA[") {
+                            decode_xml_entities(&strip_cdata(inner)).trim().to_string()
+                        } else {
+                            decode_xml_entities(inner).trim().to_string()
+                        };
+                    }
+                }
+                k += 1;
+            }
+            return String::new();
+        }
+        i = open_pos + 1;
+    }
+    String::new()
 }
 
 fn parse_attr(attrs: &str, name: &str) -> String {
-    let pattern = format!(r#"(?i)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#);
-    let Ok(rx) = Regex::new(&pattern) else {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    if name_bytes.is_empty() {
         return String::new();
-    };
-    let Some(caps) = rx.captures(attrs) else {
-        return String::new();
-    };
-    let raw = caps
-        .get(1)
-        .or_else(|| caps.get(2))
-        .or_else(|| caps.get(3))
-        .map(|m| m.as_str().trim())
-        .unwrap_or("");
-    decode_xml_entities(raw)
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && is_xml_name_byte(bytes[i]) {
+            i += 1;
+        }
+        let name_end = i;
+        if name_start == name_end {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let (val_start, val_end) = if i < bytes.len()
+                && (bytes[i] == b'"' || bytes[i] == b'\'')
+            {
+                let quote = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let ve = i;
+                if i < bytes.len() {
+                    i += 1;
+                }
+                (vs, ve)
+            } else {
+                let vs = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+                {
+                    i += 1;
+                }
+                (vs, i)
+            };
+            if bytes[name_start..name_end].eq_ignore_ascii_case(name_bytes) {
+                return decode_xml_entities(attrs[val_start..val_end].trim());
+            }
+        }
+    }
+    String::new()
 }
 
 fn resolve_http_url(raw: &str, base: &str) -> String {
@@ -325,6 +448,500 @@ fn is_media_enclosure(url: &str, mime_type: &str) -> bool {
     MEDIA_EXT_RX.is_match(url)
 }
 
+fn is_likely_cover_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let without_query_frag = lower
+        .split('#')
+        .next()
+        .unwrap_or(&lower)
+        .split('?')
+        .next()
+        .unwrap_or(&lower);
+    if without_query_frag.ends_with(".svg") || without_query_frag.ends_with(".ico") {
+        return false;
+    }
+    for bad in [
+        "gravatar",
+        "/emoji/",
+        "1x1",
+        "spacer",
+        "blank.gif",
+        "pixel.gif",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_image_url_or_mime(url: &str, mime_type: &str) -> bool {
+    static IMG_EXT_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\.(?:jpe?g|png|webp|gif|avif)(?:\?|$|#)").unwrap());
+    let lower_mime = mime_type
+        .to_ascii_lowercase()
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if lower_mime.starts_with("image/") {
+        return lower_mime != "image/svg+xml" && lower_mime != "image/x-icon";
+    }
+    IMG_EXT_RX.is_match(url)
+}
+
+fn extract_img_url_from_html(html: &str, base_url: &str) -> String {
+    static IMG_TAG_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<img\b([^>]*)>").unwrap());
+    if html.is_empty() {
+        return String::new();
+    }
+    for caps in IMG_TAG_RX.captures_iter(html) {
+        let attrs = &caps[1];
+        for attr_name in [
+            "data-original",
+            "data-src",
+            "data-lazy-src",
+            "data-lazyload",
+            "src",
+        ] {
+            let raw = parse_attr(attrs, attr_name);
+            let raw_trim = raw.trim();
+            if raw_trim.is_empty() {
+                continue;
+            }
+            let raw_lower = raw_trim.to_ascii_lowercase();
+            if raw_lower.starts_with("data:") || raw_lower.starts_with("javascript:") {
+                continue;
+            }
+            let resolved = resolve_http_url(raw_trim, base_url);
+            if is_likely_cover_image_url(&resolved) {
+                return resolved;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn extract_cover_from_rss_block(block: &str, description: &str, base_url: &str) -> String {
+    static MEDIA_THUMB_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<media:thumbnail\b([^>]*)").unwrap());
+    static MEDIA_CONTENT_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<media:content\b([^>]*)").unwrap());
+    static ENCLOSURE_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<enclosure\b([^>]*)").unwrap());
+    static LINK_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<link\b([^>]*)").unwrap());
+    static ITUNES_IMAGE_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<itunes:image\b([^>]*)").unwrap());
+    static IMAGE_BLOCK_RX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<image\b[^>]*>([\s\S]*?)</image>").unwrap());
+
+    // 1. <media:thumbnail>
+    for caps in MEDIA_THUMB_RX.captures_iter(block) {
+        let raw = {
+            let u = parse_attr(&caps[1], "url");
+            if u.is_empty() {
+                parse_attr(&caps[1], "href")
+            } else {
+                u
+            }
+        };
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 2. <media:content> (image)
+    for caps in MEDIA_CONTENT_RX.captures_iter(block) {
+        let medium = parse_attr(&caps[1], "medium");
+        let mime = parse_attr(&caps[1], "type");
+        let raw = parse_attr(&caps[1], "url");
+        let resolved = resolve_http_url(&raw, base_url);
+        if (medium.eq_ignore_ascii_case("image") || is_image_url_or_mime(&resolved, &mime))
+            && is_likely_cover_image_url(&resolved)
+        {
+            return resolved;
+        }
+    }
+
+    // 3. <enclosure> (image)
+    for caps in ENCLOSURE_RX.captures_iter(block) {
+        let mime = parse_attr(&caps[1], "type");
+        let raw = parse_attr(&caps[1], "url");
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_image_url_or_mime(&resolved, &mime) && is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 4. Atom <link rel="enclosure"> (image)
+    for caps in LINK_RX.captures_iter(block) {
+        if !parse_attr(&caps[1], "rel").eq_ignore_ascii_case("enclosure") {
+            continue;
+        }
+        let mime = parse_attr(&caps[1], "type");
+        let raw = parse_attr(&caps[1], "href");
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_image_url_or_mime(&resolved, &mime) && is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 5. <itunes:image>
+    for caps in ITUNES_IMAGE_RX.captures_iter(block) {
+        let raw = {
+            let h = parse_attr(&caps[1], "href");
+            if h.is_empty() {
+                parse_attr(&caps[1], "url")
+            } else {
+                h
+            }
+        };
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 6. <image><url>...</url></image>
+    if let Some(caps) = IMAGE_BLOCK_RX.captures(block) {
+        let raw = extract_xml_tag(&caps[1], "url");
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 7. <img> inside <content:encoded>, <content>, or description
+    for html in [
+        extract_xml_tag(block, "content:encoded"),
+        extract_xml_tag(block, "content"),
+        description.to_string(),
+    ] {
+        let found = extract_img_url_from_html(&html, base_url);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+
+    String::new()
+}
+
+fn extract_cover_from_html_anchor(attrs: &str, inner: &str, base_url: &str) -> String {
+    let from_inner = extract_img_url_from_html(inner, base_url);
+    if !from_inner.is_empty() {
+        return from_inner;
+    }
+    for attr_name in [
+        "data-cover",
+        "data-poster",
+        "data-thumb",
+        "data-thumbnail",
+        "data-bg",
+        "data-original",
+        "data-src",
+    ] {
+        let raw = parse_attr(attrs, attr_name);
+        let raw_trim = raw.trim();
+        if raw_trim.is_empty() {
+            continue;
+        }
+        let resolved = resolve_http_url(raw_trim, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+    String::new()
+}
+
+pub fn detect_image_mime(buf: &[u8], content_type: &str) -> &'static str {
+    if buf.len() >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff {
+        return "image/jpeg";
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"\x89PNG" {
+        return "image/png";
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if buf.len() >= 6 && (&buf[0..6] == b"GIF87a" || &buf[0..6] == b"GIF89a") {
+        return "image/gif";
+    }
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        return "image/avif";
+    }
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct.starts_with("image/png") {
+        "image/png"
+    } else if ct.starts_with("image/webp") {
+        "image/webp"
+    } else if ct.starts_with("image/gif") {
+        "image/gif"
+    } else if ct.starts_with("image/avif") {
+        "image/avif"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn collect_json_ld_cover_urls(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.trim().to_string());
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_ld_cover_urls(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["url", "contentUrl"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                    if !s.trim().is_empty() {
+                        out.push(s.trim().to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_cover_from_detail_html(html: &str, base_url: &str) -> String {
+    static LD_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)<script\b[^>]*type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>"#,
+        )
+        .unwrap()
+    });
+    static VIDEO_POSTER_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<video\b[^>]*\bposter\s*=\s*["']([^"']+)["']"#).unwrap()
+    });
+    static UPLOAD_OR_COVER_RX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)/wp-content/uploads/|/cover\.[a-z0-9]+(?:\?|$)").unwrap()
+    });
+
+    // 1. JSON-LD thumbnailUrl / image (root or @graph)
+    let mut ld_candidates = Vec::new();
+    for caps in LD_RX.captures_iter(html) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&caps[1]) {
+            for key in ["thumbnailUrl", "image"] {
+                if let Some(field) = val.get(key) {
+                    collect_json_ld_cover_urls(field, &mut ld_candidates);
+                }
+            }
+            if let Some(graph) = val.get("@graph").and_then(|v| v.as_array()) {
+                for node in graph {
+                    for key in ["thumbnailUrl", "image"] {
+                        if let Some(field) = node.get(key) {
+                            collect_json_ld_cover_urls(field, &mut ld_candidates);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for raw in ld_candidates {
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 2. og:image / twitter:image / twitter:image:src
+    for meta_name in ["og:image", "twitter:image", "twitter:image:src"] {
+        let raw = crate::scraper::detail::extract_meta_content(html, meta_name);
+        let resolved = resolve_http_url(&raw, base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 3. <video poster="...">
+    if let Some(caps) = VIDEO_POSTER_RX.captures(html) {
+        let resolved = resolve_http_url(&caps[1], base_url);
+        if is_likely_cover_image_url(&resolved) {
+            return resolved;
+        }
+    }
+
+    // 4. HTML content images (prefer non-thumbnail uploads/cover)
+    let html_images = crate::scraper::detail::extract_html_image_urls(html, base_url);
+    for img in &html_images {
+        if !crate::scraper::detail::is_thumbnail_image_url(img)
+            && UPLOAD_OR_COVER_RX.is_match(img)
+            && is_likely_cover_image_url(img)
+        {
+            return img.clone();
+        }
+    }
+    for img in html_images {
+        if is_likely_cover_image_url(&img) {
+            return img;
+        }
+    }
+
+    String::new()
+}
+
+pub async fn resolve_item_cover_url(
+    page_url: &str,
+    referer: &str,
+    cookies: &str,
+    credential_origin: Option<&url::Origin>,
+    user_agent: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<String> {
+    let parsed = Url::parse(page_url.trim())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::msg("详情页地址仅支持 http:// 或 https://"));
+    }
+    let eff_ref = if referer.trim().is_empty() {
+        format!("{}/", parsed.origin().ascii_serialization())
+    } else {
+        referer.trim().to_string()
+    };
+    let (resolved_url, html) = fetch_text_safe(
+        parsed.as_str(),
+        credential_origin,
+        cookies,
+        &eff_ref,
+        user_agent,
+        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        2 * 1024 * 1024,
+        cancel,
+    )
+    .await?;
+    Ok(extract_cover_from_detail_html(&html, &resolved_url))
+}
+
+pub async fn fetch_cover_image_bytes(
+    image_url: &str,
+    referer: &str,
+    cookies: &str,
+    credential_origin: Option<&url::Origin>,
+    user_agent: &str,
+    cancel: &CancellationToken,
+) -> CoreResult<(Vec<u8>, &'static str)> {
+    let mut current = Url::parse(image_url.trim())?;
+    if !matches!(current.scheme(), "http" | "https") {
+        return Err(CoreError::msg("封面地址仅支持 http:// 或 https://"));
+    }
+
+    let client = global_http_client();
+    let timeout_fut = tokio::time::sleep(Duration::from_secs(COVER_FETCH_TIMEOUT_SECS));
+    tokio::pin!(timeout_fut);
+
+    let ua = if user_agent.trim().is_empty() {
+        RSS_DEFAULT_UA
+    } else {
+        user_agent.trim()
+    };
+
+    for hop in 0..=MAX_REDIRECTS {
+        let mut req = client
+            .get(current.as_str())
+            .header("user-agent", ua)
+            .header("accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if !referer.trim().is_empty() {
+            req = req.header("referer", referer.trim());
+        }
+        if !cookies.trim().is_empty() {
+            if let Some(orig) = credential_origin {
+                if &current.origin() == orig {
+                    req = req.header("cookie", cookies.trim());
+                }
+            }
+        }
+
+        let mut resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(CoreError::aborted()),
+            _ = &mut timeout_fut => return Err(CoreError::msg("封面请求超时")),
+            r = req.send() => r?,
+        };
+
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if loc.is_none() || hop == MAX_REDIRECTS {
+                return Err(CoreError::msg(format!("封面重定向失败：HTTP {status}")));
+            }
+            let next = current
+                .join(&loc.unwrap())
+                .map_err(|_| CoreError::msg("封面重定向目标协议无效"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(CoreError::msg("封面重定向目标协议无效"));
+            }
+            current = next;
+            continue;
+        }
+
+        if !(200..300).contains(&status) {
+            let reason = resp.status().canonical_reason().unwrap_or("");
+            return Err(CoreError::msg(format!("封面请求失败：HTTP {status} {reason}")));
+        }
+
+        if let Some(cl) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if cl > MAX_COVER_BYTES {
+                return Err(CoreError::msg("封面图片体积过大"));
+            }
+        }
+
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let mut buf = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(CoreError::aborted()),
+                _ = &mut timeout_fut => return Err(CoreError::msg("封面请求超时")),
+                c = resp.chunk() => c?,
+            };
+            let Some(bytes) = chunk else {
+                break;
+            };
+            if buf.len() + bytes.len() > MAX_COVER_BYTES {
+                return Err(CoreError::msg("封面图片体积超出上限"));
+            }
+            buf.extend_from_slice(&bytes);
+        }
+
+        if !crate::scraper::artwork::is_valid_image_response(&ct, &buf) {
+            return Err(CoreError::msg("封面响应不是有效图片"));
+        }
+        let mime = detect_image_mime(&buf, &ct);
+        return Ok((buf, mime));
+    }
+
+    Err(CoreError::msg("封面重定向次数过多"))
+}
+
 pub fn make_safe_feed_slug(title: &str, fallback_id: &str) -> String {
     static WS_RX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
     static EXT_RX: LazyLock<Regex> =
@@ -505,6 +1122,7 @@ pub fn parse_rss_or_atom_feed(xml: &str, feed_url: &str, item_pattern: &str) -> 
             title
         };
         let authors = extract_authors_from_block(block, &final_title, &description);
+        let cover_url = extract_cover_from_rss_block(block, &description, feed_url);
         items.push(ParsedFeedItem {
             guid,
             title: final_title,
@@ -515,6 +1133,7 @@ pub fn parse_rss_or_atom_feed(xml: &str, feed_url: &str, item_pattern: &str) -> 
             pub_date_text,
             tags: extract_tags_from_block(block, &description),
             authors,
+            cover_url,
         });
 
         if items.len() >= MAX_ITEMS_PER_SOURCE {
@@ -644,6 +1263,7 @@ pub fn parse_html_feed(
             title
         };
         let authors = crate::scraper::detail::extract_actors_from_text(&final_title);
+        let cover_url = extract_cover_from_html_anchor(attrs, inner, list_url);
         items.push(ParsedFeedItem {
             guid: href.clone(),
             title: final_title,
@@ -654,6 +1274,7 @@ pub fn parse_html_feed(
             pub_date_text: String::new(),
             tags: Vec::new(),
             authors,
+            cover_url,
         });
 
         if items.len() >= MAX_ITEMS_PER_SOURCE {
@@ -699,25 +1320,49 @@ async fn fetch_text_safe(
     };
 
     for hop in 0..=MAX_REDIRECTS {
-        let mut req = client
-            .get(current.as_str())
-            .header("user-agent", ua)
-            .header("accept", accept);
-        if !referer.trim().is_empty() {
-            req = req.header("referer", referer.trim());
-        }
-        if !cookies.trim().is_empty() {
-            if let Some(orig) = credential_origin {
-                if &current.origin() == orig {
-                    req = req.header("cookie", cookies.trim());
+        let mut resp_opt = None;
+        let mut last_send_err = None;
+        for attempt in 0..=2u32 {
+            let mut req = client
+                .get(current.as_str())
+                .header("user-agent", ua)
+                .header("accept", accept);
+            if !referer.trim().is_empty() {
+                req = req.header("referer", referer.trim());
+            }
+            if !cookies.trim().is_empty() {
+                if let Some(orig) = credential_origin {
+                    if &current.origin() == orig {
+                        req = req.header("cookie", cookies.trim());
+                    }
+                }
+            }
+            match tokio::select! {
+                _ = cancel.cancelled() => return Err(CoreError::aborted()),
+                _ = &mut timeout_fut => return Err(CoreError::msg("请求超时")),
+                r = req.send() => r,
+            } {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_send_err = Some(e);
+                    if attempt >= 2 {
+                        break;
+                    }
+                    let delay_ms = if attempt == 0 { 500 } else { 1500 };
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(CoreError::aborted()),
+                        _ = &mut timeout_fut => return Err(CoreError::msg("请求超时")),
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
                 }
             }
         }
-
-        let mut resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::aborted()),
-            _ = &mut timeout_fut => return Err(CoreError::msg("请求超时")),
-            r = req.send() => r?,
+        let mut resp = match resp_opt {
+            Some(r) => r,
+            None => return Err(last_send_err.unwrap().into()),
         };
 
         let status = resp.status().as_u16();
@@ -966,10 +1611,15 @@ pub async fn fetch_and_parse_feed(
     )
     .await?;
 
-    let mut res = match opts.mode {
-        RssSourceMode::Html => parse_html_feed(&text, &resolved_url, &opts.item_pattern, "")?,
-        RssSourceMode::Rss => parse_rss_or_atom_feed(&text, &resolved_url, &opts.item_pattern),
-    };
+    let mode = opts.mode;
+    let item_pattern = opts.item_pattern.clone();
+    let parse_url = resolved_url.clone();
+    let mut res = tokio::task::spawn_blocking(move || match mode {
+        RssSourceMode::Html => parse_html_feed(&text, &parse_url, &item_pattern, ""),
+        RssSourceMode::Rss => Ok(parse_rss_or_atom_feed(&text, &parse_url, &item_pattern)),
+    })
+    .await
+    .map_err(|e| CoreError::msg(format!("订阅解析线程异常: {e}")))??;
     if opts.mode == RssSourceMode::Rss && !res.items.is_empty() {
         let author_map = fetch_origin_author_map(
             &res.resolved_url,
@@ -1203,6 +1853,7 @@ mod tests {
                 pub_date_text: String::new(),
                 tags: vec![],
                 authors: vec![],
+                cover_url: String::new(),
             },
             ParsedFeedItem {
                 guid: "https://example.com/v/313556/".to_string(),
@@ -1214,10 +1865,75 @@ mod tests {
                 pub_date_text: String::new(),
                 tags: vec![],
                 authors: vec!["UU睡不着".to_string()],
+                cover_url: String::new(),
             },
         ];
         enrich_items_with_author_map(&mut items, &map);
         assert_eq!(items[0].authors, vec!["UU睡不着".to_string()]);
         assert_eq!(items[1].authors, vec!["UU睡不着".to_string()]);
+    }
+
+    #[test]
+    fn extracts_covers_from_rss_html_and_detects_mime() {
+        let xml = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+            <channel>
+                <title>Test Feed</title>
+                <item>
+                    <title>Media Thumb</title>
+                    <link>https://example.com/v/1</link>
+                    <media:thumbnail url="/thumbs/1.jpg" />
+                </item>
+                <item>
+                    <title>Image Enclosure</title>
+                    <link>https://example.com/v/2</link>
+                    <enclosure url="https://cdn.example.com/2.webp" type="image/webp" length="1234" />
+                </item>
+                <item>
+                    <title>Desc Img</title>
+                    <link>https://example.com/v/3</link>
+                    <description><![CDATA[<p><img src="https://cdn.example.com/3.png" /></p>]]></description>
+                </item>
+            </channel>
+        </rss>"#;
+        let parsed = parse_rss_or_atom_feed(xml, "https://example.com/rss.xml", "");
+        assert_eq!(parsed.items.len(), 3);
+        assert_eq!(parsed.items[0].cover_url, "https://example.com/thumbs/1.jpg");
+        assert_eq!(parsed.items[1].cover_url, "https://cdn.example.com/2.webp");
+        assert_eq!(parsed.items[1].enclosure_url, "");
+        assert_eq!(parsed.items[2].cover_url, "https://cdn.example.com/3.png");
+
+        let html = r#"<html><body><a href="/watch/42"><img data-src="/img/42.jpg" alt="Clip 42" /></a></body></html>"#;
+        let html_parsed = parse_html_feed(html, "https://example.com/list", "", "").unwrap();
+        assert_eq!(html_parsed.items.len(), 1);
+        assert_eq!(html_parsed.items[0].cover_url, "https://example.com/img/42.jpg");
+
+        assert_eq!(detect_image_mime(&[0xff, 0xd8, 0xff, 0xe0], ""), "image/jpeg");
+        assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\n", ""), "image/png");
+        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP", ""), "image/webp");
+        assert_eq!(detect_image_mime(b"GIF89a", ""), "image/gif");
+        assert_eq!(detect_image_mime(b"", "image/avif"), "image/avif");
+    }
+
+    #[test]
+    fn fast_xml_tag_and_attr_scanners_handle_edge_cases() {
+        let block = concat!(
+            "<item><title2>wrong</title2>",
+            "<TITLE lang=\"zh\">",
+            "<![CDATA[中文标题 </TITLE> 结束]]>",
+            "</TITLE>",
+            "<empty />",
+            "<empty>ok</empty>",
+            "<desc>A &amp; B</desc></item>"
+        );
+        assert_eq!(extract_xml_tag(block, "title"), "中文标题 </TITLE> 结束");
+        assert_eq!(extract_xml_tag(block, "empty"), "ok");
+        assert_eq!(extract_xml_tag(block, "desc"), "A & B");
+        assert_eq!(extract_xml_tag(block, "missing"), "");
+
+        let attrs = r#"title="url=fake" data-src='/a/b.jpg' url="https://ok.test/1?a=1&amp;b=2" plain=yes"#;
+        assert_eq!(parse_attr(attrs, "url"), "https://ok.test/1?a=1&b=2");
+        assert_eq!(parse_attr(attrs, "src"), "");
+        assert_eq!(parse_attr(attrs, "data-src"), "/a/b.jpg");
+        assert_eq!(parse_attr(attrs, "plain"), "yes");
     }
 }

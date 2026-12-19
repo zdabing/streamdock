@@ -1665,6 +1665,123 @@ textarea:disabled {
   flex: 1;
 }
 
+.sd-rss-thumb {
+  position: relative;
+  flex-shrink: 0;
+  width: 96px;
+  aspect-ratio: 16 / 10;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-well);
+  color: var(--text-tertiary);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.sd-rss-thumb.is-loaded {
+  cursor: zoom-in;
+}
+
+.sd-rss-thumb.is-loaded:hover {
+  border-color: var(--accent);
+}
+
+.sd-rss-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sd-rss-thumb-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  opacity: 0.65;
+}
+
+.sd-rss-thumb.is-loading .sd-rss-thumb-placeholder {
+  opacity: 0.4;
+}
+
+.sd-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.sd-lightbox-backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  cursor: default;
+}
+
+.sd-lightbox-card {
+  position: relative;
+  z-index: 1;
+  width: min(760px, 100%);
+  max-height: 90dvh;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+.sd-lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sd-lightbox-head strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sd-lightbox-img {
+  width: 100%;
+  max-height: calc(90dvh - 120px);
+  object-fit: contain;
+  background: #0d0e11;
+  display: block;
+}
+
+.sd-lightbox-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .sd-rss-item-body {
   min-width: 0;
   display: flex;
@@ -2853,6 +2970,10 @@ dialog.sd-drawer .sd-dialog-surface {
   .sd-rss-item {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .sd-rss-thumb {
+    width: 82px;
   }
 
   .sd-rss-item-right {

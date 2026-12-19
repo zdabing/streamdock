@@ -232,6 +232,7 @@ impl RssSubscriptionService {
                     pub_date_text: it.pub_date_text,
                     tags: it.tags,
                     authors: it.authors,
+                    cover_url: it.cover_url,
                     fetched_at: now,
                     status: RssItemStatus::New,
                     task_url: String::new(),
@@ -513,41 +514,48 @@ impl RssSubscriptionService {
     }
 
     pub async fn refresh_source(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         cancel: CancellationToken,
     ) -> CoreResult<RssRefreshResult> {
         let key = id.trim().to_string();
-        let existing_rx = {
+        let mut rx = {
             let mut map = self.inflight_refreshes.lock().await;
-            if let Some(rx) = map.get(&key) {
-                Some(rx.clone())
+            if let Some(existing) = map.get(&key) {
+                existing.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx);
+                map.insert(key.clone(), rx.clone());
                 drop(map);
-                let result = self.do_refresh_source(&key, cancel).await;
-                let sent = match &result {
-                    Ok(ok) => Ok(ok.clone()),
-                    Err(e) => Err(e.to_string()),
-                };
-                self.inflight_refreshes.lock().await.remove(&key);
-                let _ = tx.send(Some(sent));
-                return result;
+                let svc = self.clone();
+                let key_bg = key.clone();
+                let bg_cancel = self.shutdown_cancel.child_token();
+                tokio::spawn(async move {
+                    let result = svc.do_refresh_source(&key_bg, bg_cancel).await;
+                    let sent = match &result {
+                        Ok(ok) => Ok(ok.clone()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    svc.inflight_refreshes.lock().await.remove(&key_bg);
+                    let _ = tx.send(Some(sent));
+                });
+                rx
             }
         };
 
-        if let Some(mut rx) = existing_rx {
-            loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res.map_err(CoreError::msg);
-                }
-                if rx.changed().await.is_err() {
-                    return Err(CoreError::msg("刷新订阅失败"));
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return res.map_err(CoreError::msg);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(CoreError::aborted()),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(CoreError::msg("刷新订阅失败"));
+                    }
                 }
             }
         }
-        unreachable!()
     }
 
     async fn do_refresh_source(
@@ -628,6 +636,9 @@ impl RssSubscriptionService {
                     if !raw.authors.is_empty() {
                         old.authors = raw.authors;
                     }
+                    if !raw.cover_url.is_empty() {
+                        old.cover_url = raw.cover_url;
+                    }
                     positions.push(pos);
                     orig_jsons.push(Some(raw_json));
                     merged.push(old);
@@ -644,6 +655,7 @@ impl RssSubscriptionService {
                         pub_date_text: raw.pub_date_text,
                         tags: raw.tags,
                         authors: raw.authors,
+                        cover_url: raw.cover_url,
                         fetched_at: now,
                         status: RssItemStatus::New,
                         task_url: String::new(),
@@ -832,21 +844,25 @@ impl RssSubscriptionService {
         .await;
 
         if let Err(ref err) = res {
-            let mut map = self.sources.lock().await;
-            if let Some(s) = map.get_mut(id) {
-                s.fail_count = s.fail_count.saturating_add(1);
-                s.last_error = {
-                    let msg = err.to_string();
-                    if msg.is_empty() {
+            if !err.is_aborted() {
+                let msg = {
+                    let m = err.to_string();
+                    if m.is_empty() {
                         "抓取订阅失败".to_string()
                     } else {
-                        msg
+                        m
                     }
                 };
-                let cloned = s.clone();
-                drop(map);
-                let _ = self.store.save_rss_source(&cloned);
-                self.notify_change().await;
+                tracing::warn!("RSS 刷新失败 [{}]: {}", source.name, msg);
+                let mut map = self.sources.lock().await;
+                if let Some(s) = map.get_mut(id) {
+                    s.fail_count = s.fail_count.saturating_add(1);
+                    s.last_error = msg;
+                    let cloned = s.clone();
+                    drop(map);
+                    let _ = self.store.save_rss_source(&cloned);
+                    self.notify_change().await;
+                }
             }
         }
 

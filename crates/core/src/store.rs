@@ -1476,6 +1476,38 @@ impl Store {
         Ok(changed)
     }
 
+    pub fn update_rss_item_cover_url(
+        &self,
+        source_id: &str,
+        guid: &str,
+        cover_url: &str,
+    ) -> CoreResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let raw_opt = conn
+            .query_row(
+                "SELECT payload_json FROM rss_items WHERE source_id = ?1 AND guid = ?2",
+                params![source_id, guid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(raw) = raw_opt else {
+            return Ok(false);
+        };
+        let Ok(mut item) = serde_json::from_str::<RssFeedItem>(&raw) else {
+            return Ok(false);
+        };
+        if item.cover_url == cover_url {
+            return Ok(false);
+        }
+        item.cover_url = cover_url.to_string();
+        let json = serde_json::to_string(&item)?;
+        conn.execute(
+            "UPDATE rss_items SET payload_json = ?3 WHERE source_id = ?1 AND guid = ?2",
+            params![source_id, guid, json],
+        )?;
+        Ok(true)
+    }
+
     pub fn compute_rss_counts(&self, source_id: &str) -> CoreResult<RssItemCounts> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

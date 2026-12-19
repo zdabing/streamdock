@@ -42,6 +42,53 @@ import AppIcon from './AppIcon.vue';
 type ThemeMode = 'system' | 'light' | 'dark';
 type ViewTab = 'tasks' | 'rss' | 'watch' | 'scrape' | 'settings';
 type SettingsTab = 'download' | 'network' | 'appearance';
+type TaskTab = 'active' | 'done' | 'error';
+
+interface HashRouteState {
+  view: ViewTab;
+  taskTab?: TaskTab;
+  settingsTab?: SettingsTab;
+  rssId?: string;
+  watchId?: string;
+}
+
+function safeDecodeHashPart(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseHashRoute(rawHash: string): HashRouteState | null {
+  const stripped = rawHash.replace(/^#\/?/, '').trim();
+  if (!stripped) return { view: 'tasks', taskTab: 'active' };
+  const slashIdx = stripped.indexOf('/');
+  const head = (slashIdx >= 0 ? stripped.slice(0, slashIdx) : stripped).toLowerCase();
+  const tail = slashIdx >= 0 ? safeDecodeHashPart(stripped.slice(slashIdx + 1)).trim() : '';
+
+  if (head === 'tasks') {
+    const taskTab: TaskTab = tail === 'done' || tail === 'error' ? tail : 'active';
+    return { view: 'tasks', taskTab };
+  }
+  if (head === 'rss') {
+    return { view: 'rss', rssId: tail || undefined };
+  }
+  if (head === 'watch') {
+    return { view: 'watch', watchId: tail || undefined };
+  }
+  if (head === 'scrape') {
+    return { view: 'scrape' };
+  }
+  if (head === 'settings') {
+    const nextSettingsTab: SettingsTab = tail === 'network' || tail === 'appearance' ? tail : 'download';
+    return { view: 'settings', settingsTab: nextSettingsTab };
+  }
+  // Ignore non-route hashes such as "#main-content" (skip-link anchor).
+  return null;
+}
+
+const initialRoute = parseHashRoute(typeof window !== 'undefined' ? window.location.hash : '');
 
 const appVersion = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : 'dev';
 const savedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('m3u8-theme') : null;
@@ -73,8 +120,8 @@ watchEffect(() => {
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
 });
 
-const view = ref<ViewTab>('tasks');
-const settingsTab = ref<SettingsTab>('download');
+const view = ref<ViewTab>(initialRoute?.view ?? 'tasks');
+const settingsTab = ref<SettingsTab>(initialRoute?.settingsTab ?? 'download');
 const settingsBusy = ref(false);
 const settingsError = ref('');
 
@@ -136,7 +183,7 @@ let scrapeController: AbortController | undefined;
 const tasks = ref<Record<string, TaskItem>>({});
 const connection = ref<'connecting' | 'online' | 'offline'>('connecting');
 const loading = ref(true);
-const tab = ref<'active' | 'done' | 'error'>('active');
+const tab = ref<TaskTab>(initialRoute?.taskTab ?? 'active');
 const search = ref('');
 const busy = ref(false);
 const pending = reactive(new Set<string>());
@@ -259,8 +306,8 @@ const config = reactive<ServerConfig>({
 
 const rssSources = ref<RssSource[]>([]);
 const rssUnreadTotal = computed(() => rssSources.value.reduce((sum, item) => sum + (item.unreadCount || 0), 0));
-const rssSelectedId = ref('');
-const rssDetailOpen = ref(false);
+const rssSelectedId = ref(initialRoute?.rssId ?? '');
+const rssDetailOpen = ref(Boolean(initialRoute?.rssId));
 const activeRssSource = computed(() => rssSources.value.find(item => item.id === rssSelectedId.value) || rssSources.value[0]);
 const rssItemsPage = ref<RssItemsPage | null>(null);
 const rssItemsLoading = ref(false);
@@ -314,8 +361,8 @@ const rssForm = reactive({
 // ==================== Watch Center (Author + Multi-Keyword) ====================
 const watchSubs = ref<WatchSubscription[]>([]);
 const watchMissingTotal = computed(() => watchSubs.value.reduce((sum, item) => sum + (item.missingCount || 0), 0));
-const watchSelectedId = ref('');
-const watchDetailOpen = ref(false);
+const watchSelectedId = ref(initialRoute?.watchId ?? '');
+const watchDetailOpen = ref(Boolean(initialRoute?.watchId));
 const activeWatchSub = computed(() => watchSubs.value.find(item => item.id === watchSelectedId.value) || watchSubs.value[0]);
 const watchAudit = ref<WatchAuditResult | null>(null);
 const watchAuditLoading = ref(false);
@@ -632,6 +679,7 @@ watch(visible, items => {
   const urlSet = new Set(items.map(task => task.url));
   for (const url of selected) if (!urlSet.has(url)) selected.delete(url);
 });
+const coverPreview = ref<{ title: string; src: string; link: string } | null>(null);
 const modalOpen = computed(
   () =>
     newDownloadOpen.value ||
@@ -642,7 +690,8 @@ const modalOpen = computed(
     rssEditorOpen.value ||
     !!rssDeleteSource.value ||
     watchEditorOpen.value ||
-    !!watchDeleteSub.value
+    !!watchDeleteSub.value ||
+    !!coverPreview.value
 );
 watch(modalOpen, open => {
   document.documentElement.classList.toggle('modal-open', open);
@@ -762,18 +811,25 @@ async function load() {
     rssSources.value = Array.isArray(sourcesData) ? sourcesData : [];
     watchSubs.value = Array.isArray(watchData) ? watchData : [];
     if (watchSelectedId.value && !watchSubs.value.some(item => item.id === watchSelectedId.value)) {
+      if (watchDetailOpen.value) replaceNextHashSync = true;
       watchSelectedId.value = '';
       watchDetailOpen.value = false;
       watchAudit.value = null;
     }
     if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
     if (rssSelectedId.value && !rssSources.value.some(item => item.id === rssSelectedId.value)) {
+      if (rssDetailOpen.value) replaceNextHashSync = true;
       rssSelectedId.value = '';
       rssDetailOpen.value = false;
       rssItemsPage.value = null;
     }
     if (!rssSelectedId.value && rssSources.value.length) rssSelectedId.value = rssSources.value[0].id;
-    if (view.value === 'rss' && activeRssSource.value && !rssItemsPage.value && !rssItemsLoading.value) void loadRssItems();
+    if (view.value === 'rss' && activeRssSource.value && (!rssItemsPage.value || rssItemsPage.value.sourceId !== activeRssSource.value.id) && !rssItemsLoading.value) {
+      void loadRssItems();
+    }
+    if (view.value === 'watch' && activeWatchSub.value && (!watchAudit.value || watchAudit.value.subscriptionId !== activeWatchSub.value.id) && !watchAuditLoading.value) {
+      void runWatchAudit();
+    }
     if (scrapeCfgData && (!scrapeConfigHydrated || (cfgRevision === scrapeConfigRevision && !scrapeConfigTimer))) {
       applyScrapeConfig(scrapeCfgData);
     }
@@ -806,6 +862,7 @@ function connect() {
       if (message.type === 'rssSources') {
         rssSources.value = Array.isArray(message.data) ? message.data : [];
         if (rssSelectedId.value && !rssSources.value.some(item => item.id === rssSelectedId.value)) {
+          if (rssDetailOpen.value) replaceNextHashSync = true;
           rssSelectedId.value = '';
           rssDetailOpen.value = false;
           rssItemsPage.value = null;
@@ -826,11 +883,15 @@ function connect() {
       if (message.type === 'watchSubscriptions') {
         watchSubs.value = Array.isArray(message.data) ? message.data : [];
         if (watchSelectedId.value && !watchSubs.value.some(item => item.id === watchSelectedId.value)) {
+          if (watchDetailOpen.value) replaceNextHashSync = true;
           watchSelectedId.value = '';
           watchDetailOpen.value = false;
           watchAudit.value = null;
         }
         if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
+        if (view.value === 'watch' && activeWatchSub.value && (!watchAudit.value || watchAudit.value.subscriptionId !== activeWatchSub.value.id) && !watchAuditLoading.value) {
+          void runWatchAudit();
+        }
       }
     } catch {
       notify('任务数据接收失败，正在重新同步', true);
@@ -1105,6 +1166,7 @@ async function saveSettings() {
   settingsError.value = '';
   try {
     await api('config', { ...config });
+    reobservePendingCovers({ allEmpty: true });
     notify('下载设置已保存');
   } catch (error) {
     settingsError.value = (error as Error).message;
@@ -1165,6 +1227,7 @@ async function modalSubmit() {
       loginOpen.value = false;
       connect();
       await load();
+      reobservePendingCovers();
     } else if (newDownloadOpen.value) {
       if (entryMode.value === 'extract') await submitExtracted();
       else await submit();
@@ -1213,10 +1276,12 @@ async function modalSubmit() {
         scrapeDownloadImages: rssForm.scrapeDownloadImages,
       };
       if (rssEditingSource.value) {
-        await api<RssSource>(`rss/sources/${encodeURIComponent(rssEditingSource.value.id)}`, payload);
+        const editedId = rssEditingSource.value.id;
+        await api<RssSource>(`rss/sources/${encodeURIComponent(editedId)}`, payload);
         notify('订阅源已更新');
         await load();
         if (view.value === 'rss' && activeRssSource.value) await loadRssItems();
+        reobservePendingCovers({ sourceId: editedId });
       } else {
         const created = await api<RssSource>('rss/sources', { ...payload, fetchNow: true });
         rssSelectedId.value = created.id;
@@ -1961,6 +2026,7 @@ async function refreshActiveRss() {
     notify(`刷新完成：共 ${res.totalItems} 条（新增 ${res.added} 条${res.autoQueued ? `，自动入队 ${res.autoQueued}` : ''}）`);
     await load();
     await loadRssItems();
+    reobservePendingCovers({ sourceId: source.id });
   } catch (error) {
     notify((error as Error).message, true);
   } finally {
@@ -2128,12 +2194,206 @@ function rssReasonLabel(item: RssFeedItem) {
   }
 }
 
+// ==================== RSS & Watch Cover Lazy Loader & Preview ====================
+const MAX_COVER_CONCURRENCY = 4;
+const MAX_COVER_CACHE = 250;
+const coverBlobUrls = reactive<Record<string, string>>({});
+const coverStates = reactive<Record<string, 'loading' | 'loaded' | 'empty'>>({});
+const coverBlobOrder: string[] = [];
+const coverQueuedKeys = new Set<string>();
+const coverQueue: Array<{ key: string; sourceId: string; guid: string }> = [];
+const coverMetaMap = new WeakMap<Element, { sourceId: string; guid: string }>();
+const coverMountedEls = new Set<Element>();
+const coverElByKey = new Map<string, Element>();
+let coverActiveCount = 0;
+let coverGeneration = 0;
+let coverObserver: IntersectionObserver | null = null;
+
+function coverKey(sourceId: string, guid: string) {
+  return `${sourceId}\0${guid}`;
+}
+
+function getCoverObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null;
+  if (coverObserver) return coverObserver;
+  coverObserver = new IntersectionObserver(
+    entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const meta = coverMetaMap.get(entry.target);
+        coverObserver?.unobserve(entry.target);
+        if (meta) enqueueCoverFetch(meta.sourceId, meta.guid);
+      }
+    },
+    { rootMargin: '220px 0px' }
+  );
+  return coverObserver;
+}
+
+function pumpCoverQueue() {
+  while (coverActiveCount < MAX_COVER_CONCURRENCY && coverQueue.length > 0) {
+    const job = coverQueue.shift();
+    if (!job) break;
+    coverQueuedKeys.delete(job.key);
+    if (coverStates[job.key] === 'loaded' || coverStates[job.key] === 'empty') continue;
+    const gen = coverGeneration;
+    coverActiveCount++;
+    coverStates[job.key] = 'loading';
+    void fetch(
+      `/api/rss/cover?sourceId=${encodeURIComponent(job.sourceId)}&guid=${encodeURIComponent(job.guid)}`,
+      { headers: { authorization: token.value } }
+    )
+      .then(async res => {
+        if (gen !== coverGeneration) return;
+        if (res.status === 401) {
+          delete coverStates[job.key];
+          return;
+        }
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.status === 200 && ct.startsWith('image/')) {
+          const blob = await res.blob();
+          if (gen !== coverGeneration) return;
+          if (!blob.size) {
+            coverStates[job.key] = 'empty';
+            return;
+          }
+          const url = URL.createObjectURL(blob);
+          const prev = coverBlobUrls[job.key];
+          if (prev) URL.revokeObjectURL(prev);
+          coverBlobUrls[job.key] = url;
+          coverStates[job.key] = 'loaded';
+          const existingIdx = coverBlobOrder.indexOf(job.key);
+          if (existingIdx >= 0) coverBlobOrder.splice(existingIdx, 1);
+          coverBlobOrder.push(job.key);
+          let attempts = 0;
+          const maxAttempts = coverBlobOrder.length;
+          while (coverBlobOrder.length > MAX_COVER_CACHE && attempts < maxAttempts) {
+            attempts++;
+            const oldestKey = coverBlobOrder.shift();
+            if (!oldestKey) break;
+            const oldUrl = coverBlobUrls[oldestKey];
+            if (oldUrl && oldUrl === coverPreview.value?.src) {
+              coverBlobOrder.push(oldestKey);
+              continue;
+            }
+            if (oldUrl) URL.revokeObjectURL(oldUrl);
+            delete coverBlobUrls[oldestKey];
+            delete coverStates[oldestKey];
+          }
+        } else {
+          coverStates[job.key] = 'empty';
+        }
+      })
+      .catch(() => {
+        if (gen === coverGeneration) coverStates[job.key] = 'empty';
+      })
+      .finally(() => {
+        coverActiveCount = Math.max(0, coverActiveCount - 1);
+        if (gen === coverGeneration) pumpCoverQueue();
+      });
+  }
+}
+
+function enqueueCoverFetch(sourceId: string, guid: string) {
+  if (!sourceId || !guid || loginOpen.value) return;
+  const key = coverKey(sourceId, guid);
+  if (coverStates[key] || coverQueuedKeys.has(key)) return;
+  coverQueuedKeys.add(key);
+  coverQueue.push({ key, sourceId, guid });
+  pumpCoverQueue();
+}
+
+function reobservePendingCovers(options?: { sourceId?: string; allEmpty?: boolean }) {
+  if (options?.allEmpty) {
+    for (const key of Object.keys(coverStates)) {
+      if (coverStates[key] === 'empty') delete coverStates[key];
+    }
+  } else if (options?.sourceId) {
+    const prefix = `${options.sourceId}\0`;
+    for (const key of Object.keys(coverStates)) {
+      if (key.startsWith(prefix) && coverStates[key] === 'empty') delete coverStates[key];
+    }
+  }
+  const observer = getCoverObserver();
+  for (const el of coverMountedEls) {
+    const meta = coverMetaMap.get(el);
+    if (!meta) continue;
+    if (coverStates[coverKey(meta.sourceId, meta.guid)]) continue;
+    if (observer) observer.observe(el);
+    else enqueueCoverFetch(meta.sourceId, meta.guid);
+  }
+}
+
+function bindCoverEl(el: unknown, sourceId: string, guid: string) {
+  if (!sourceId || !guid) return;
+  const key = coverKey(sourceId, guid);
+  if (el instanceof Element) {
+    const prev = coverElByKey.get(key);
+    if (prev === el && coverMountedEls.has(el)) return;
+    if (prev && prev !== el) {
+      coverObserver?.unobserve(prev);
+      coverMetaMap.delete(prev);
+      coverMountedEls.delete(prev);
+    }
+    coverElByKey.set(key, el);
+    coverMetaMap.set(el, { sourceId, guid });
+    coverMountedEls.add(el);
+    if (coverStates[key]) return;
+    const observer = getCoverObserver();
+    if (observer) observer.observe(el);
+    else enqueueCoverFetch(sourceId, guid);
+  } else {
+    const prev = coverElByKey.get(key);
+    if (prev) {
+      coverObserver?.unobserve(prev);
+      coverMetaMap.delete(prev);
+      coverMountedEls.delete(prev);
+      coverElByKey.delete(key);
+    }
+  }
+}
+
+function openCoverPreview(sourceId: string, guid: string, titleText: string, link = '') {
+  const src = coverBlobUrls[coverKey(sourceId, guid)];
+  if (!src) return;
+  coverPreview.value = { title: titleText, src, link };
+}
+
+function closeCoverPreview() {
+  coverPreview.value = null;
+}
+
+function onCoverPreviewKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && coverPreview.value) {
+    closeCoverPreview();
+  }
+}
+
+function resetCoverCache() {
+  coverGeneration++;
+  coverObserver?.disconnect();
+  coverObserver = null;
+  coverQueue.length = 0;
+  coverQueuedKeys.clear();
+  coverActiveCount = 0;
+  for (const key of Object.keys(coverBlobUrls)) {
+    URL.revokeObjectURL(coverBlobUrls[key]);
+    delete coverBlobUrls[key];
+  }
+  coverBlobOrder.length = 0;
+  for (const key of Object.keys(coverStates)) {
+    delete coverStates[key];
+  }
+  coverPreview.value = null;
+}
+
 function logout() {
   clearSavedToken();
   token.value = '';
   tasks.value = {};
   rssSources.value = [];
   rssItemsPage.value = null;
+  resetCoverCache();
   scrapeJob.value = null;
   scrapeScanResult.value = null;
   scrapeSelected.clear();
@@ -2143,6 +2403,7 @@ function logout() {
   lastSavedScrapeConfigJson = '';
   scrapeScanDirs.value = ['./downloads'];
   socket?.close();
+  replaceNextHashSync = true;
   view.value = 'tasks';
   closeModal();
   loginOpen.value = true;
@@ -2152,6 +2413,83 @@ function logout() {
 function fileUrl(task: TaskItem) {
   return `/api/file?url=${encodeURIComponent(task.url)}&token=${encodeURIComponent(token.value)}`;
 }
+let syncingFromHash = false;
+let replaceNextHashSync = false;
+
+function buildHashFromState(): string {
+  if (view.value === 'rss') {
+    return rssDetailOpen.value && rssSelectedId.value ? `#rss/${encodeURIComponent(rssSelectedId.value)}` : '#rss';
+  }
+  if (view.value === 'watch') {
+    return watchDetailOpen.value && watchSelectedId.value ? `#watch/${encodeURIComponent(watchSelectedId.value)}` : '#watch';
+  }
+  if (view.value === 'scrape') return '#scrape';
+  if (view.value === 'settings') {
+    return settingsTab.value === 'download' ? '#settings' : `#settings/${settingsTab.value}`;
+  }
+  return tab.value === 'active' ? '#tasks' : `#tasks/${tab.value}`;
+}
+
+watch([view, tab, settingsTab, rssSelectedId, rssDetailOpen, watchSelectedId, watchDetailOpen], () => {
+  if (syncingFromHash || typeof window === 'undefined') return;
+  const replace = replaceNextHashSync;
+  replaceNextHashSync = false;
+  const nextHash = buildHashFromState();
+  const currentHash = window.location.hash;
+  if (nextHash === currentHash || (!currentHash && nextHash === '#tasks')) return;
+  const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+  if (replace) {
+    window.history.replaceState(null, '', nextUrl);
+  } else {
+    window.history.pushState(null, '', nextUrl);
+  }
+});
+
+function applyHashRoute() {
+  if (typeof window === 'undefined') return;
+  const route = parseHashRoute(window.location.hash);
+  if (!route) return;
+  syncingFromHash = true;
+  view.value = route.view;
+  if (route.view === 'tasks') {
+    tab.value = route.taskTab ?? 'active';
+  } else if (route.view === 'settings') {
+    settingsTab.value = route.settingsTab ?? 'download';
+  } else if (route.view === 'rss') {
+    if (route.rssId) {
+      const changed = rssSelectedId.value !== route.rssId;
+      rssSelectedId.value = route.rssId;
+      rssDetailOpen.value = true;
+      if (changed) {
+        rssPage.value = 1;
+        rssSelectedGuids.clear();
+      }
+    } else {
+      rssDetailOpen.value = false;
+      if (!rssSelectedId.value && rssSources.value.length) rssSelectedId.value = rssSources.value[0].id;
+    }
+    if (activeRssSource.value && (!rssItemsPage.value || rssItemsPage.value.sourceId !== activeRssSource.value.id) && !rssItemsLoading.value) {
+      void loadRssItems();
+    }
+  } else if (route.view === 'watch') {
+    if (route.watchId) {
+      const changed = watchSelectedId.value !== route.watchId;
+      watchSelectedId.value = route.watchId;
+      watchDetailOpen.value = true;
+      if (changed) watchSelectedGuids.clear();
+    } else {
+      watchDetailOpen.value = false;
+      if (!watchSelectedId.value && watchSubs.value.length) watchSelectedId.value = watchSubs.value[0].id;
+    }
+    if (activeWatchSub.value && (!watchAudit.value || watchAudit.value.subscriptionId !== activeWatchSub.value.id) && !watchAuditLoading.value) {
+      void runWatchAudit();
+    }
+  }
+  void nextTick(() => {
+    syncingFromHash = false;
+  });
+}
+
 function onVisible() {
   if (!document.hidden) {
     void load();
@@ -2161,6 +2499,9 @@ function onVisible() {
 onMounted(() => {
   void load();
   connect();
+  window.addEventListener('hashchange', applyHashRoute);
+  window.addEventListener('popstate', applyHashRoute);
+  window.addEventListener('keydown', onCoverPreviewKeydown);
   document.addEventListener('visibilitychange', onVisible);
   mediaQuery?.addEventListener('change', onSystemThemeChange);
 });
@@ -2168,6 +2509,7 @@ onBeforeUnmount(() => {
   stopped = true;
   cancelExtraction();
   cancelScan();
+  resetCoverCache();
   clearTimeout(scrapeConfigTimer);
   clearInterval(segmentTimer);
   clearTimeout(reconnectTimer);
@@ -2175,6 +2517,9 @@ onBeforeUnmount(() => {
   clearTimeout(rssSearchTimer);
   socket?.close();
   document.documentElement.classList.remove('modal-open');
+  window.removeEventListener('hashchange', applyHashRoute);
+  window.removeEventListener('popstate', applyHashRoute);
+  window.removeEventListener('keydown', onCoverPreviewKeydown);
   document.removeEventListener('visibilitychange', onVisible);
   mediaQuery?.removeEventListener('change', onSystemThemeChange);
 });
@@ -2187,7 +2532,7 @@ onBeforeUnmount(() => {
     <!-- Desktop Fixed Frosted Sidebar -->
     <aside class="sd-sidebar" aria-label="主侧边栏">
       <div class="sd-brand-block">
-        <a class="sd-brand" href="/" aria-label="StreamDock 首页">
+        <a class="sd-brand" href="#tasks" aria-label="StreamDock 首页" @click.prevent="closeModal(); view = 'tasks'; tab = 'active'">
           <span class="sd-brand-icon"><AppIcon name="bolt" :size="17" /></span>
           <span class="sd-brand-text">
             <strong>StreamDock</strong>
@@ -2253,7 +2598,7 @@ onBeforeUnmount(() => {
       <!-- Mobile Sticky Compact Header -->
       <header class="sd-mobile-header">
         <div class="sd-mobile-header-left">
-          <a class="sd-brand" href="/" aria-label="StreamDock 首页">
+          <a class="sd-brand" href="#tasks" aria-label="StreamDock 首页" @click.prevent="closeModal(); view = 'tasks'; tab = 'active'">
             <span class="sd-brand-icon"><AppIcon name="bolt" :size="16" /></span>
             <strong>StreamDock</strong>
           </a>
@@ -2774,6 +3119,25 @@ onBeforeUnmount(() => {
                       <input type="checkbox" :checked="rssSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleRssGuid(item.guid)" />
                       <span class="sr-only">选择 {{ item.title }}</span>
                     </label>
+                    <button
+                      :ref="el => bindCoverEl(el, activeRssSource.id, item.guid)"
+                      type="button"
+                      class="sd-rss-thumb"
+                      :class="{ 'is-loaded': !!coverBlobUrls[coverKey(activeRssSource.id, item.guid)], 'is-loading': coverStates[coverKey(activeRssSource.id, item.guid)] === 'loading' }"
+                      :disabled="!coverBlobUrls[coverKey(activeRssSource.id, item.guid)]"
+                      :aria-label="coverBlobUrls[coverKey(activeRssSource.id, item.guid)] ? `放大预览 ${item.title} 封面` : `${item.title} 暂无封面`"
+                      @click.stop="openCoverPreview(activeRssSource.id, item.guid, item.title, item.link)"
+                    >
+                      <img
+                        v-if="coverBlobUrls[coverKey(activeRssSource.id, item.guid)]"
+                        :src="coverBlobUrls[coverKey(activeRssSource.id, item.guid)]"
+                        :alt="item.title"
+                        loading="lazy"
+                      />
+                      <span v-else class="sd-rss-thumb-placeholder">
+                        <AppIcon name="image" :size="18" />
+                      </span>
+                    </button>
                     <div class="sd-rss-item-body">
                       <strong class="sd-rss-item-title">{{ item.title }}</strong>
                       <div class="sd-rss-item-meta">
@@ -3031,6 +3395,25 @@ onBeforeUnmount(() => {
                       <input type="checkbox" :checked="watchSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleWatchGuid(item.guid)" />
                       <span class="sr-only">选择 {{ item.title }}</span>
                     </label>
+                    <button
+                      :ref="el => bindCoverEl(el, item.sourceId, item.guid)"
+                      type="button"
+                      class="sd-rss-thumb"
+                      :class="{ 'is-loaded': !!coverBlobUrls[coverKey(item.sourceId, item.guid)], 'is-loading': coverStates[coverKey(item.sourceId, item.guid)] === 'loading' }"
+                      :disabled="!coverBlobUrls[coverKey(item.sourceId, item.guid)]"
+                      :aria-label="coverBlobUrls[coverKey(item.sourceId, item.guid)] ? `放大预览 ${item.title} 封面` : `${item.title} 暂无封面`"
+                      @click.stop="openCoverPreview(item.sourceId, item.guid, item.title, item.link)"
+                    >
+                      <img
+                        v-if="coverBlobUrls[coverKey(item.sourceId, item.guid)]"
+                        :src="coverBlobUrls[coverKey(item.sourceId, item.guid)]"
+                        :alt="item.title"
+                        loading="lazy"
+                      />
+                      <span v-else class="sd-rss-thumb-placeholder">
+                        <AppIcon name="image" :size="18" />
+                      </span>
+                    </button>
                     <div class="sd-rss-item-body">
                       <strong class="sd-rss-item-title">{{ item.title }}</strong>
                       <div class="sd-rss-item-meta">
@@ -3634,6 +4017,33 @@ onBeforeUnmount(() => {
       <button type="button" class="icon-btn" style="width: 24px; height: 24px" aria-label="关闭提示" @click="notice = ''">
         <AppIcon name="close" :size="14" />
       </button>
+    </div>
+
+    <!-- Cover Lightbox Preview -->
+    <div v-if="coverPreview" class="sd-lightbox" role="dialog" aria-modal="true" :aria-label="coverPreview.title">
+      <button type="button" class="sd-lightbox-backdrop" aria-label="关闭封面预览" @click="closeCoverPreview" />
+      <div class="sd-lightbox-card">
+        <div class="sd-lightbox-head">
+          <strong>{{ coverPreview.title }}</strong>
+          <button type="button" class="icon-btn" aria-label="关闭封面预览" @click="closeCoverPreview">
+            <AppIcon name="close" :size="18" />
+          </button>
+        </div>
+        <img class="sd-lightbox-img" :src="coverPreview.src" :alt="coverPreview.title" />
+        <div class="sd-lightbox-foot">
+          <a
+            v-if="coverPreview.link && /^https?:\/\//i.test(coverPreview.link)"
+            class="btn btn-sm btn-secondary"
+            :href="coverPreview.link"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <AppIcon name="link" :size="13" /><span>打开原页面</span>
+          </a>
+          <span v-else />
+          <button type="button" class="btn btn-sm btn-primary" @click="closeCoverPreview">关闭</button>
+        </div>
+      </div>
     </div>
 
     <!-- Modals & Right Slide-Over Inspector Drawer -->

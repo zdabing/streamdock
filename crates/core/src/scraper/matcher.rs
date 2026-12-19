@@ -1,7 +1,7 @@
 use crate::contract::{ScrapeCandidate, ScrapeSourceType};
 use crate::error::{CoreError, CoreResult};
 use crate::http::{decode_b64_utf8, md5_hex};
-use crate::rss_parser::{decode_xml_entities, strip_cdata};
+use crate::rss_parser::decode_xml_entities;
 use crate::scraper::detail::{
     DEFAULT_SCRAPER_UA, extract_actors_from_text, extract_html_image_urls, extract_path_id,
     resolve_http_url, scraper_http_client, split_tag_list, strip_html_tags,
@@ -30,6 +30,8 @@ pub struct RawRssCatalogItem {
     pub tags: Vec<String>,
     #[serde(default)]
     pub authors: Vec<String>,
+    #[serde(default)]
+    pub cover_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -212,19 +214,7 @@ fn index_catalog_items(
 }
 
 fn extract_catalog_tag(block: &str, tag: &str) -> String {
-    let pattern = format!(r"(?is)<{tag}\b[^>]*>([\s\S]*?)</{tag}>");
-    let Ok(rx) = Regex::new(&pattern) else {
-        return String::new();
-    };
-    let Some(caps) = rx.captures(block) else {
-        return String::new();
-    };
-    let inner = &caps[1];
-    if inner.contains("<![CDATA[") {
-        strip_cdata(inner)
-    } else {
-        decode_xml_entities(inner).trim().to_string()
-    }
+    crate::rss_parser::extract_xml_tag(block, tag)
 }
 
 pub fn parse_rss_catalog_xml(xml: &str, rss_url: &str) -> (String, Vec<RawRssCatalogItem>) {
@@ -280,6 +270,11 @@ pub fn parse_rss_catalog_xml(xml: &str, rss_url: &str) -> (String, Vec<RawRssCat
             pub_date,
             tags: split_tag_list(&description),
             authors: extract_actors_from_text(block),
+            cover_url: crate::rss_parser::extract_cover_from_rss_block(
+                block,
+                &description,
+                rss_url,
+            ),
         });
     }
     (feed_title, raw_items)

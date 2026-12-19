@@ -88,6 +88,20 @@ pub fn has_expired_signature(url: &Url) -> bool {
     secs * 1000 <= now_ms
 }
 
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.last().is_some_and(|p| p == &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("{0}")]
@@ -98,7 +112,7 @@ pub enum CoreError {
     Message(String),
     #[error("该地址返回的是 HLS 播放列表")]
     PlaylistFallback,
-    #[error("RestartDirectDownload")]
+    #[error("服务端分片范围校验不一致，请重新下载")]
     RestartDownload,
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -108,7 +122,7 @@ pub enum CoreError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
-    #[error(transparent)]
+    #[error("{}", format_reqwest_error(.0))]
     Reqwest(#[from] reqwest::Error),
 }
 

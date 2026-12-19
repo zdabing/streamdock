@@ -373,6 +373,7 @@ export interface RssFeedItem {
   pubDateText: string;
   tags: string[];
   authors?: string[];
+  coverUrl?: string;
   fetchedAt: number;
   status: RssItemStatus;
   taskUrl: string;
@@ -487,6 +488,7 @@ export interface WatchAuditItem {
   pubDateText: string;
   authors: string[];
   tags: string[];
+  coverUrl?: string;
   episodeKey: string;
   status: WatchAuditStatus;
   matchScore: number;

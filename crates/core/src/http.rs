@@ -113,7 +113,9 @@ fn build_http_client_with(
     let mut builder = Client::builder()
         .redirect(redirect)
         .connect_timeout(timeout)
-        .read_timeout(timeout);
+        .read_timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30));
 
     let clean_no_proxy: String = proxy
         .no_proxy
