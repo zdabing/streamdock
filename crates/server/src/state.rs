@@ -323,7 +323,7 @@ impl ServerState {
                 .scrape_cfg
                 .sources
                 .iter()
-                .map(|src| (src.id.clone(), src.referer.clone()))
+                .map(|src| (src.id.clone(), src.referer.clone().unwrap_or_default()))
                 .collect()
         };
         let mut cache = self.watch_cover_items.lock().unwrap();
