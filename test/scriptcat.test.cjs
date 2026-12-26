@@ -990,3 +990,143 @@ test('ScriptCat extracts player tokenSession, updates URLs on token refresh, and
   assert.equal(sentPayload.tokenSession.cookie, 'cf_clearance=p1');
   assert.equal(sentPayload.requestHeaders.cookie, 'cdn_sid=c1');
 });
+
+test('ScriptCat v1.4.0 supports Escape dismissal, aria-pressed filter sync, popover toast, and mobile swipe-down close', () => {
+  class Element {
+    constructor() {
+      this.children = [];
+      this.style = {};
+      this.value = '';
+      this.hidden = false;
+      this.className = '';
+      this.attrs = new Map();
+      this.listeners = new Map();
+      this.popoverOpen = false;
+      this.focused = false;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren() {
+      this.children = [];
+    }
+    setAttribute(name, value) {
+      this.attrs.set(name, String(value));
+    }
+    getAttribute(name) {
+      return this.attrs.get(name) ?? null;
+    }
+    addEventListener(name, fn) {
+      if (!this.listeners.has(name)) this.listeners.set(name, []);
+      this.listeners.get(name).push(fn);
+    }
+    dispatch(name, event) {
+      for (const fn of this.listeners.get(name) || []) fn(event);
+    }
+    matches(sel) {
+      return sel === ':popover-open' ? this.popoverOpen : false;
+    }
+    showPopover() {
+      this.popoverOpen = true;
+    }
+    hidePopover() {
+      this.popoverOpen = false;
+    }
+    focus() {
+      this.focused = true;
+    }
+  }
+  const fields = new Map();
+  const panel = new Element();
+  panel.hidden = true;
+  const root = {
+    innerHTML: '',
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, new Element());
+      return fields.get(id);
+    },
+    querySelector: () => panel,
+  };
+  const winListeners = new Map();
+  const window = {
+    innerWidth: 390,
+    innerHeight: 844,
+    addEventListener(name, fn) {
+      if (!winListeners.has(name)) winListeners.set(name, []);
+      winListeners.get(name).push(fn);
+    },
+  };
+  window.top = window;
+  const sandbox = {
+    unsafeWindow: {
+      XMLHttpRequest: class XHR {
+        open() {}
+        setRequestHeader() {}
+        send() {}
+      },
+    },
+    window,
+    location: new URL('https://video.example/watch/9'),
+    document: {
+      title: '演示视频',
+      documentElement: new Element(),
+      createElement: () => Object.assign(new Element(), { attachShadow: () => root }),
+      referrerPolicy: '',
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    navigator: { userAgent: 'mobile-ua' },
+    URL,
+    Headers,
+    TextDecoder,
+    setInterval: () => 0,
+    setTimeout,
+    clearTimeout,
+    GM_getValue: key => (key === 'docker-settings' ? { server: 'http://docker.local:6600', secret: 'sec', hideWhenEmpty: false } : null),
+    GM_setValue() {},
+    GM_registerMenuCommand() {},
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../examples/scriptcat-downloader.user.js'), 'utf8'), sandbox);
+
+  // Verify Shadow DOM template uses light-dark(), popover="manual", container queries, and v1.4.0
+  assert.match(root.innerHTML, /color-scheme:light dark/);
+  assert.match(root.innerHTML, /light-dark\(/);
+  assert.match(root.innerHTML, /container:panel \/ inline-size/);
+  assert.match(root.innerHTML, /id="toast" popover="manual"/);
+  assert.match(root.innerHTML, /v1\.4\.0/);
+
+  // Filter buttons sync aria-pressed
+  root.getElementById('toggle').onclick();
+  assert.equal(panel.hidden, false);
+  assert.equal(root.getElementById('filter-all').getAttribute('aria-pressed'), 'true');
+  root.getElementById('filter-sub').onclick();
+  assert.equal(root.getElementById('filter-all').getAttribute('aria-pressed'), 'false');
+  assert.equal(root.getElementById('filter-sub').getAttribute('aria-pressed'), 'true');
+
+  // Escape closes panel and restores focus to toggle button
+  for (const fn of winListeners.get('keydown') || []) fn({ key: 'Escape', preventDefault() {} });
+  assert.equal(panel.hidden, true);
+  assert.equal(root.getElementById('toggle').focused, true);
+
+  // Toast promotes via showPopover() and hides on tap
+  root.getElementById('toggle').onclick();
+  root.getElementById('server').value = 'http://docker.local:6600';
+  root.getElementById('secret').value = 'sec';
+  root.getElementById('save').onclick();
+  const toast = root.getElementById('toast');
+  assert.equal(toast.hidden, false);
+  assert.equal(toast.popoverOpen, true);
+  toast.onclick();
+  assert.equal(toast.hidden, true);
+  assert.equal(toast.popoverOpen, false);
+
+  // Mobile sheet swipe-down >= 56px closes panel
+  const head = root.getElementById('panel-head');
+  head.dispatch('pointerdown', { pointerId: 1, clientY: 120 });
+  head.dispatch('pointermove', { pointerId: 1, clientY: 200 });
+  assert.equal(panel.style.transform, 'translateY(80px)');
+  head.dispatch('pointerup', { pointerId: 1, clientY: 200 });
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.style.transform, '');
+});

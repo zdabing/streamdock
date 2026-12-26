@@ -91,8 +91,15 @@ function parseHashRoute(rawHash: string): HashRouteState | null {
 const initialRoute = parseHashRoute(typeof window !== 'undefined' ? window.location.hash : '');
 
 const appVersion = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : 'dev';
-const savedTheme = typeof localStorage !== 'undefined' ? localStorage.getItem('m3u8-theme') : null;
-const themeMode = ref<ThemeMode>(savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system' ? savedTheme : 'system');
+function readSavedThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem('m3u8-theme');
+    return saved === 'light' || saved === 'dark' ? saved : 'system';
+  } catch {
+    return 'system';
+  }
+}
+const themeMode = ref<ThemeMode>(typeof localStorage !== 'undefined' ? readSavedThemeMode() : 'system');
 const mediaQuery = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 const systemDark = ref(mediaQuery?.matches ?? false);
 const resolvedTheme = computed(() => (themeMode.value === 'system' ? (systemDark.value ? 'dark' : 'light') : themeMode.value));
@@ -101,24 +108,84 @@ function onSystemThemeChange(event: MediaQueryListEvent) {
   systemDark.value = event.matches;
 }
 
+function onThemeStorage(event: StorageEvent) {
+  if (event.key === 'm3u8-theme' || event.key === null) {
+    themeMode.value = readSavedThemeMode();
+  }
+}
+
 function setThemeMode(next: ThemeMode) {
   themeMode.value = next;
   try {
-    localStorage.setItem('m3u8-theme', next);
+    if (next === 'system') localStorage.removeItem('m3u8-theme');
+    else localStorage.setItem('m3u8-theme', next);
   } catch {
     /* Ignore storage errors. */
   }
 }
 
 function toggleTheme() {
-  setThemeMode(resolvedTheme.value === 'dark' ? 'light' : 'dark');
+  const target: 'light' | 'dark' = resolvedTheme.value === 'dark' ? 'light' : 'dark';
+  const systemScheme: 'light' | 'dark' = systemDark.value ? 'dark' : 'light';
+  setThemeMode(target === systemScheme ? 'system' : target);
 }
 
 watchEffect(() => {
-  document.documentElement.dataset.theme = resolvedTheme.value;
+  const schemeMeta = themeMode.value === 'system' ? 'light dark' : themeMode.value;
+  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', schemeMeta);
   const color = resolvedTheme.value === 'dark' ? '#111215' : '#f5f5f7';
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
 });
+
+const mobileHeaderHidden = ref(false);
+const taskSelectMode = ref(false);
+const rssSelectMode = ref(false);
+const watchSelectMode = ref(false);
+
+function toggleTaskSelectMode() {
+  taskSelectMode.value = !taskSelectMode.value;
+  if (!taskSelectMode.value) selected.clear();
+}
+
+function toggleRssSelectMode() {
+  rssSelectMode.value = !rssSelectMode.value;
+  if (!rssSelectMode.value) rssSelectedGuids.clear();
+}
+
+function toggleWatchSelectMode() {
+  watchSelectMode.value = !watchSelectMode.value;
+  if (!watchSelectMode.value) watchSelectedGuids.clear();
+}
+
+function scrollTabIntoView(event: Event) {
+  const target = event.currentTarget;
+  if (target instanceof HTMLElement) {
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+const scrollFadeObservers = new WeakMap<Element, IntersectionObserver>();
+function bindScrollStrip(el: unknown) {
+  if (!(el instanceof HTMLElement)) return;
+  if (typeof CSS !== 'undefined' && CSS.supports?.('animation-timeline', 'scroll()')) return;
+  if (scrollFadeObservers.has(el) || typeof IntersectionObserver === 'undefined') return;
+  const items = Array.from(el.children).filter(child => child.tagName !== 'LEGEND');
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!first || !last || first === last) return;
+  const observer = new IntersectionObserver(
+    entries => {
+      for (const { target, intersectionRatio } of entries) {
+        if (target === first) el.classList.toggle('more-start', intersectionRatio < 1);
+        if (target === last) el.classList.toggle('more-end', intersectionRatio < 1);
+      }
+    },
+    { root: el, threshold: 1, rootMargin: '1px' }
+  );
+  observer.observe(first);
+  observer.observe(last);
+  scrollFadeObservers.set(el, observer);
+}
 
 const view = ref<ViewTab>(initialRoute?.view ?? 'tasks');
 const settingsTab = ref<SettingsTab>(initialRoute?.settingsTab ?? 'download');
@@ -184,7 +251,7 @@ const tasks = ref<Record<string, TaskItem>>({});
 const connection = ref<'connecting' | 'online' | 'offline'>('connecting');
 const loading = ref(true);
 const tab = ref<TaskTab>(initialRoute?.taskTab ?? 'active');
-const search = ref('');
+const taskSearch = ref('');
 const busy = ref(false);
 const pending = reactive(new Set<string>());
 const selected = reactive(new Set<string>());
@@ -291,6 +358,12 @@ const rememberLogin = ref(true);
 const token = ref(readSavedToken());
 const inputRef = ref<HTMLTextAreaElement>();
 const modalRef = ref<HTMLDialogElement>();
+const lightboxRef = ref<HTMLDialogElement>();
+const toastRef = ref<HTMLDivElement>();
+const liveAnnouncement = ref('');
+let lastLiveAnnouncement = '';
+const toastPinned = ref(false);
+const toastVisible = ref(false);
 const config = reactive<ServerConfig>({
   saveDir: './downloads',
   threadNum: 4,
@@ -427,7 +500,9 @@ function openWatch(mobileList = false) {
 function selectWatchSub(id: string) {
   watchSelectedId.value = id;
   watchDetailOpen.value = true;
+  watchSelectMode.value = false;
   watchSelectedGuids.clear();
+  if (typeof window !== 'undefined' && window.innerWidth <= 833) window.scrollTo({ top: 0, behavior: 'auto' });
   void runWatchAudit();
 }
 
@@ -670,7 +745,7 @@ const runningRatio = computed(() => Math.min(100, Math.round((running.value / Ma
 const speed = computed(() => active.value.reduce((sum, task) => sum + (task.status === 'resume' ? task.speed || 0 : 0), 0));
 const visible = computed(() =>
   (tab.value === 'done' ? complete.value : tab.value === 'error' ? active.value.filter(task => task.status === 'error') : active.value)
-    .filter(task => `${name(task)} ${task.browserSource || task.url}`.toLowerCase().includes(search.value.toLowerCase()))
+    .filter(task => `${name(task)} ${task.browserSource || task.url}`.toLowerCase().includes(taskSearch.value.toLowerCase()))
     .sort((a, b) => (b.startTime || 0) - (a.startTime || 0))
 );
 const selectedTasks = computed(() => visible.value.filter(task => selected.has(task.url)));
@@ -690,11 +765,25 @@ const modalOpen = computed(
     rssEditorOpen.value ||
     !!rssDeleteSource.value ||
     watchEditorOpen.value ||
-    !!watchDeleteSub.value ||
-    !!coverPreview.value
+    !!watchDeleteSub.value
 );
-watch(modalOpen, open => {
-  document.documentElement.classList.toggle('modal-open', open);
+const isDestructiveModal = computed(() => removeTasks.value.length > 0 || !!rssDeleteSource.value || !!watchDeleteSub.value);
+
+watchEffect(() => {
+  if (typeof document === 'undefined') return;
+  let pageTitle = 'StreamDock · 流媒体下载器';
+  if (view.value === 'tasks') {
+    pageTitle = tab.value === 'done' ? '已完成任务 · StreamDock' : tab.value === 'error' ? '失败任务 · StreamDock' : '任务概览 · StreamDock';
+  } else if (view.value === 'rss') {
+    pageTitle = rssDetailOpen.value && activeRssSource.value ? `${activeRssSource.value.name} · RSS 订阅 · StreamDock` : 'RSS 订阅 · StreamDock';
+  } else if (view.value === 'watch') {
+    pageTitle = watchDetailOpen.value && activeWatchSub.value ? `${activeWatchSub.value.name} · 追更中心 · StreamDock` : '追更中心 · StreamDock';
+  } else if (view.value === 'scrape') {
+    pageTitle = '媒体刮削 · StreamDock';
+  } else if (view.value === 'settings') {
+    pageTitle = '系统设置 · StreamDock';
+  }
+  document.title = pageTitle;
 });
 const lines = computed(() =>
   urls.value
@@ -761,13 +850,59 @@ function label(task: TaskItem) {
 function progress(task: TaskItem) {
   return task.status === 'done' ? 100 : task.phase === 'merging' ? task.mergeProgress || 0 : Math.min(99, task.progress || 0);
 }
-function notify(message: string, error = false) {
-  notice.value = message;
-  noticeError.value = error;
+function scheduleToastDismiss() {
   clearTimeout(noticeTimer);
+  if (toastPinned.value) return;
   noticeTimer = setTimeout(() => {
-    notice.value = '';
+    if (!toastPinned.value) dismissNotice();
   }, 5000);
+}
+
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  toastVisible.value = false;
+  const el = toastRef.value;
+  if (!el) return;
+  el.classList.remove('is-open');
+  try {
+    if (el.matches(':popover-open')) el.hidePopover?.();
+  } catch {
+    /* Ignore unsupported popover API. */
+  }
+}
+
+function setToastPinned(pinned: boolean) {
+  toastPinned.value = pinned;
+  if (pinned) clearTimeout(noticeTimer);
+  else if (toastVisible.value) scheduleToastDismiss();
+}
+
+function notify(message: string, error = false) {
+  const text = String(message || '').trim();
+  if (!text) return;
+  notice.value = text;
+  noticeError.value = error;
+  toastVisible.value = true;
+  const doc = document as Document & { ariaNotify?: (msg: string, opts?: { priority?: 'normal' | 'high' }) => void };
+  if (typeof doc.ariaNotify === 'function') {
+    doc.ariaNotify(text, { priority: error ? 'high' : 'normal' });
+  } else {
+    const nextAnnouncement = text === lastLiveAnnouncement ? `${text}\u00A0` : text;
+    lastLiveAnnouncement = nextAnnouncement;
+    liveAnnouncement.value = nextAnnouncement;
+  }
+  void nextTick(() => {
+    const el = toastRef.value;
+    if (!el) return;
+    el.classList.add('is-open');
+    try {
+      if (el.matches(':popover-open') && modalOpen.value) el.hidePopover?.();
+      if (!el.matches(':popover-open')) el.showPopover?.();
+    } catch {
+      /* Fallback to fixed positioning when Popover API is unavailable. */
+    }
+  });
+  scheduleToastDismiss();
 }
 
 async function api<T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -1122,6 +1257,25 @@ function navigateSettingsTabs(event: KeyboardEvent) {
   document.getElementById(`settings-${tabs[next]}-tab`)?.focus();
 }
 
+function navigateRssEditorTabs(event: KeyboardEvent) {
+  const tabs = ['basic', 'filter', 'advanced'] as const;
+  const index = tabs.indexOf(rssEditorTab.value);
+  const next =
+    event.key === 'ArrowRight'
+      ? (index + 1) % tabs.length
+      : event.key === 'ArrowLeft'
+        ? (index + tabs.length - 1) % tabs.length
+        : event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? tabs.length - 1
+            : -1;
+  if (next < 0) return;
+  event.preventDefault();
+  rssEditorTab.value = tabs[next];
+  document.getElementById(`rss-editor-${tabs[next]}-tab`)?.focus();
+}
+
 function batchTargets(type: 'pause' | 'resume' | 'retry-failed', selectedOnly = false) {
   return (selectedOnly ? selectedTasks.value : all.value).filter(
     task =>
@@ -1151,8 +1305,68 @@ async function batch(type: 'pause' | 'resume' | 'retry-failed', selectedOnly = f
   }
 }
 
+let displayTransitionSupport: boolean | undefined;
+function canTransitionDisplay() {
+  if (displayTransitionSupport !== undefined) return displayTransitionSupport;
+  if (typeof window === 'undefined' || !window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
+    return false;
+  }
+  const probe = document.createElement('div');
+  probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+  document.body.appendChild(probe);
+  getComputedStyle(probe).display;
+  probe.style.display = 'none';
+  displayTransitionSupport = getComputedStyle(probe).display === 'block';
+  probe.remove();
+  return displayTransitionSupport;
+}
+
+function supportsTopLayerExit() {
+  return typeof window !== 'undefined' && Boolean(window.CSS?.supports?.('overlay', 'auto')) && canTransitionDisplay();
+}
+
+async function closeDialogAnimated(dialog: HTMLDialogElement | undefined, onClosed?: () => void) {
+  if (!dialog) {
+    onClosed?.();
+    return;
+  }
+  if (dialog.open && !supportsTopLayerExit()) {
+    dialog.setAttribute('data-closing', '');
+    const animations = dialog.getAnimations?.({ subtree: true }) ?? [];
+    if (animations.length > 0) {
+      await Promise.race([Promise.allSettled(animations.map(a => a.finished)), new Promise(resolve => setTimeout(resolve, 320))]);
+    }
+    if (!dialog.hasAttribute('data-closing')) return;
+    dialog.removeAttribute('data-closing');
+  }
+  if (dialog.open) dialog.close();
+  onClosed?.();
+}
+
+const dialogPressedOutside = new WeakMap<HTMLDialogElement, boolean>();
+function isOutsideDialogSurface(event: PointerEvent, dialog: HTMLDialogElement) {
+  const surface = dialog.firstElementChild;
+  const rect = (surface ?? dialog).getBoundingClientRect();
+  return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+}
+
+function onDialogPointerDown(event: PointerEvent, dialog: HTMLDialogElement | undefined, dismissible: boolean) {
+  if (!dialog || !dismissible) return;
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  dialogPressedOutside.set(dialog, isOutsideDialogSurface(event, dialog));
+}
+
+function onDialogPointerUp(event: PointerEvent, dialog: HTMLDialogElement | undefined, dismissible: boolean, closeFn: () => void) {
+  if (!dialog || !dismissible) return;
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  const startedOutside = dialogPressedOutside.get(dialog);
+  dialogPressedOutside.delete(dialog);
+  if (startedOutside && isOutsideDialogSurface(event, dialog)) closeFn();
+}
+
 async function openModal() {
   await nextTick();
+  modalRef.value?.removeAttribute('data-closing');
   if (!modalRef.value?.open) modalRef.value?.showModal();
 }
 function openSettings(nextTab: SettingsTab = 'download') {
@@ -1174,8 +1388,7 @@ async function saveSettings() {
     settingsBusy.value = false;
   }
 }
-function closeModal() {
-  if (loginOpen.value || modalBusy.value) return;
+function clearModalState() {
   cancelExtraction();
   clearInterval(segmentTimer);
   detailsUrl.value = '';
@@ -1191,7 +1404,17 @@ function closeModal() {
   watchEditingSub.value = null;
   watchDeleteSub.value = null;
   modalError.value = '';
-  modalRef.value?.close();
+}
+function closeModal() {
+  if (loginOpen.value || modalBusy.value) return;
+  void closeDialogAnimated(modalRef.value, clearModalState);
+}
+function onModalNativeClose() {
+  if (loginOpen.value) {
+    void openModal();
+    return;
+  }
+  clearModalState();
 }
 async function edit(task: TaskItem) {
   editTask.value = task;
@@ -1363,6 +1586,8 @@ function eta(seconds = 0) {
   return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 async function newDownload(mode: 'download' | 'extract' = 'download') {
+  if (loginOpen.value) return;
+  clearModalState();
   switchEntry(mode);
   newDownloadOpen.value = true;
   await openModal();
@@ -1973,8 +2198,10 @@ function selectRssSource(sourceId: string) {
   rssSelectedId.value = sourceId;
   rssPage.value = 1;
   rssStatusFilter.value = 'all';
+  rssSelectMode.value = false;
   rssSelectedGuids.clear();
   rssDetailOpen.value = true;
+  if (typeof window !== 'undefined' && window.innerWidth <= 833) window.scrollTo({ top: 0, behavior: 'auto' });
   void loadRssItems();
 }
 
@@ -2357,16 +2584,16 @@ function openCoverPreview(sourceId: string, guid: string, titleText: string, lin
   const src = coverBlobUrls[coverKey(sourceId, guid)];
   if (!src) return;
   coverPreview.value = { title: titleText, src, link };
+  void nextTick(() => {
+    lightboxRef.value?.removeAttribute('data-closing');
+    if (!lightboxRef.value?.open) lightboxRef.value?.showModal();
+  });
 }
 
 function closeCoverPreview() {
-  coverPreview.value = null;
-}
-
-function onCoverPreviewKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && coverPreview.value) {
-    closeCoverPreview();
-  }
+  void closeDialogAnimated(lightboxRef.value, () => {
+    coverPreview.value = null;
+  });
 }
 
 function resetCoverCache() {
@@ -2384,6 +2611,7 @@ function resetCoverCache() {
   for (const key of Object.keys(coverStates)) {
     delete coverStates[key];
   }
+  if (lightboxRef.value?.open) lightboxRef.value.close();
   coverPreview.value = null;
 }
 
@@ -2405,7 +2633,8 @@ function logout() {
   socket?.close();
   replaceNextHashSync = true;
   view.value = 'tasks';
-  closeModal();
+  clearModalState();
+  if (modalRef.value?.open) modalRef.value.close();
   loginOpen.value = true;
   void openModal();
   notify('已退出当前浏览器登录');
@@ -2490,18 +2719,45 @@ function applyHashRoute() {
   });
 }
 
+let lastScrollY = 0;
+function onWindowScroll() {
+  if (typeof window === 'undefined' || window.innerWidth > 833) {
+    mobileHeaderHidden.value = false;
+    return;
+  }
+  const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  const y = Math.max(0, Math.min(window.scrollY, maxScroll));
+  if (Math.abs(y - lastScrollY) < 6) return;
+  mobileHeaderHidden.value = y > lastScrollY && y > 64;
+  lastScrollY = y;
+}
+
 function onVisible() {
   if (!document.hidden) {
     void load();
     if (connection.value !== 'online') connect();
   }
 }
+function onToastPin() {
+  setToastPinned(true);
+}
+function onToastUnpin() {
+  setToastPinned(false);
+}
+
 onMounted(() => {
   void load();
   connect();
   window.addEventListener('hashchange', applyHashRoute);
   window.addEventListener('popstate', applyHashRoute);
-  window.addEventListener('keydown', onCoverPreviewKeydown);
+  window.addEventListener('storage', onThemeStorage);
+  if (typeof CSS === 'undefined' || !CSS.supports?.('container-type', 'scroll-state')) {
+    window.addEventListener('scroll', onWindowScroll, { passive: true });
+  }
+  toastRef.value?.addEventListener('mouseenter', onToastPin);
+  toastRef.value?.addEventListener('mouseleave', onToastUnpin);
+  toastRef.value?.addEventListener('focusin', onToastPin);
+  toastRef.value?.addEventListener('focusout', onToastUnpin);
   document.addEventListener('visibilitychange', onVisible);
   mediaQuery?.addEventListener('change', onSystemThemeChange);
 });
@@ -2516,10 +2772,14 @@ onBeforeUnmount(() => {
   clearTimeout(noticeTimer);
   clearTimeout(rssSearchTimer);
   socket?.close();
-  document.documentElement.classList.remove('modal-open');
   window.removeEventListener('hashchange', applyHashRoute);
   window.removeEventListener('popstate', applyHashRoute);
-  window.removeEventListener('keydown', onCoverPreviewKeydown);
+  window.removeEventListener('storage', onThemeStorage);
+  window.removeEventListener('scroll', onWindowScroll);
+  toastRef.value?.removeEventListener('mouseenter', onToastPin);
+  toastRef.value?.removeEventListener('mouseleave', onToastUnpin);
+  toastRef.value?.removeEventListener('focusin', onToastPin);
+  toastRef.value?.removeEventListener('focusout', onToastUnpin);
   document.removeEventListener('visibilitychange', onVisible);
   mediaQuery?.removeEventListener('change', onSystemThemeChange);
 });
@@ -2580,35 +2840,38 @@ onBeforeUnmount(() => {
             <span>浏览器嗅探增强</span>
           </span>
         </a>
-        <fieldset class="sd-theme-switch" aria-label="外观模式切换">
-          <button type="button" :class="{ 'is-active': resolvedTheme === 'light' }" aria-label="切换浅色模式" @click="setThemeMode('light')">
-            <AppIcon name="sun" :size="14" />
-            <span>浅色</span>
-          </button>
-          <button type="button" :class="{ 'is-active': resolvedTheme === 'dark' }" aria-label="切换深色模式" @click="setThemeMode('dark')">
-            <AppIcon name="moon" :size="14" />
-            <span>深色</span>
-          </button>
-        </fieldset>
+        <button
+          type="button"
+          class="sd-theme-toggle-btn"
+          :aria-label="resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'"
+          :title="themeMode === 'system' ? `当前跟随系统（${resolvedTheme === 'dark' ? '深色' : '浅色'}），点击临时切换` : '点击切换主题并恢复跟随系统'"
+          @click="toggleTheme"
+        >
+          <span class="sd-theme-toggle-left">
+            <AppIcon :name="resolvedTheme === 'dark' ? 'moon' : 'sun'" :size="15" />
+            <span>{{ resolvedTheme === 'dark' ? '深色外观' : '浅色外观' }}</span>
+          </span>
+          <span class="sd-theme-toggle-state">{{ themeMode === 'system' ? '跟随系统' : '已固定' }}</span>
+        </button>
       </div>
     </aside>
 
     <!-- Main Workspace Column -->
     <div class="sd-main">
-      <!-- Mobile Sticky Compact Header -->
-      <header class="sd-mobile-header">
+      <!-- Mobile Sticky Compact Header (auto-hides on scroll down) -->
+      <header class="sd-mobile-header" :class="{ 'is-scroll-hidden': mobileHeaderHidden }">
         <div class="sd-mobile-header-left">
           <a class="sd-brand" href="#tasks" aria-label="StreamDock 首页" @click.prevent="closeModal(); view = 'tasks'; tab = 'active'">
             <span class="sd-brand-icon"><AppIcon name="bolt" :size="16" /></span>
             <strong>StreamDock</strong>
           </a>
-          <span class="sd-version-pill" :title="`StreamDock v${appVersion}`">v{{ appVersion }}</span>
-          <i class="sd-conn-dot" :style="{ background: connection === 'online' ? 'var(--green)' : connection === 'connecting' ? 'var(--amber)' : 'var(--red)' }" :title="connection === 'online' ? '服务已连接' : connection === 'connecting' ? '正在连接' : '服务未连接'" />
+          <i class="sd-conn-dot" :class="connection" :title="connection === 'online' ? '服务已连接' : connection === 'connecting' ? '正在连接' : '服务未连接'" />
         </div>
         <div class="sd-mobile-header-right">
-          <span class="sd-speed-pill">↓ {{ bytes(speed) }}/s</span>
-          <button type="button" class="icon-btn" :aria-label="resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'" @click="toggleTheme">
-            <AppIcon :name="resolvedTheme === 'dark' ? 'sun' : 'moon'" :size="18" />
+          <span class="sd-speed-pill" title="实时总下载速率"><span class="sr-only">实时速率 </span>↓ {{ bytes(speed) }}/s</span>
+          <button type="button" class="btn btn-primary btn-sm sd-mobile-new-btn" aria-label="新建下载" @click="newDownload('download')">
+            <AppIcon name="plus" :size="16" />
+            <span>新建</span>
           </button>
         </div>
       </header>
@@ -2628,22 +2891,33 @@ onBeforeUnmount(() => {
               <p>HLS 流媒体、直链文件与字幕集中管理</p>
             </div>
             <div class="sd-topbar-actions">
-              <label class="sd-search">
-                <AppIcon name="search" :size="15" />
-                <input v-model="search" type="search" placeholder="搜索文件名或链接…" aria-label="搜索下载任务" />
-              </label>
+              <search class="sd-search-landmark">
+                <label class="sd-search">
+                  <AppIcon name="search" :size="15" />
+                  <input
+                    v-model="taskSearch"
+                    type="search"
+                    placeholder="搜索文件名或链接…"
+                    aria-label="搜索下载任务"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="search"
+                  />
+                </label>
+              </search>
               <button type="button" class="btn btn-secondary" aria-label="打开网页提取" @click="newDownload('extract')">
                 <AppIcon name="link" :size="15" />
                 <span>网页提取</span>
               </button>
-              <button type="button" class="btn btn-primary" @click="newDownload('download')">
+              <button type="button" class="btn btn-primary sd-desktop-only-cta" @click="newDownload('download')">
                 <AppIcon name="plus" :size="15" />
                 <span>新建下载</span>
               </button>
             </div>
           </div>
 
-          <section class="sd-metrics" aria-label="运行指标">
+          <section :ref="bindScrollStrip" class="sd-metrics sd-tabs-scroll" aria-label="运行指标">
             <div class="sd-metric-card">
               <div class="sd-metric-head">
                 <span class="sd-metric-head-left">
@@ -2654,10 +2928,10 @@ onBeforeUnmount(() => {
               </div>
               <strong class="sd-metric-value">↓ {{ bytes(speed) }}<small>/s</small></strong>
               <span class="sd-metric-sub">{{ running ? `${running} 个任务正在高速拉取` : '当前队列空闲' }}</span>
-              <div class="sd-metric-track"><i :style="{ width: `${runningRatio}%` }" /></div>
+              <progress class="sd-progress thin" :value="runningRatio" max="100" aria-hidden="true" />
             </div>
 
-            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'active' }" @click="tab = 'active'">
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'active' }" :aria-pressed="tab === 'active'" @click="tab = 'active'">
               <div class="sd-metric-head">
                 <span class="sd-metric-head-left">
                   <AppIcon name="layers" :size="14" />
@@ -2667,10 +2941,10 @@ onBeforeUnmount(() => {
               </div>
               <strong class="sd-metric-value">{{ active.length }}</strong>
               <span class="sd-metric-sub">{{ running }} 下载中 · {{ Math.max(0, active.length - running) }} 排队或暂停</span>
-              <div class="sd-metric-track"><i :style="{ width: active.length ? `${Math.max(12, runningRatio)}%` : '0%' }" /></div>
+              <progress class="sd-progress thin" :value="active.length ? Math.max(12, runningRatio) : 0" max="100" aria-hidden="true" />
             </button>
 
-            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'done' }" @click="tab = 'done'">
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'done' }" :aria-pressed="tab === 'done'" @click="tab = 'done'">
               <div class="sd-metric-head">
                 <span class="sd-metric-head-left">
                   <AppIcon name="check" :size="14" />
@@ -2680,10 +2954,10 @@ onBeforeUnmount(() => {
               </div>
               <strong class="sd-metric-value">{{ complete.length }}</strong>
               <span class="sd-metric-sub">合计 {{ bytes(completedBytes) }}</span>
-              <div class="sd-metric-track green"><i :style="{ width: complete.length ? '100%' : '0%' }" /></div>
+              <progress class="sd-progress thin done" :value="complete.length ? 100 : 0" max="100" aria-hidden="true" />
             </button>
 
-            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'error', danger: errors > 0 }" @click="tab = 'error'">
+            <button type="button" class="sd-metric-card interactive" :class="{ selected: tab === 'error', danger: errors > 0 }" :aria-pressed="tab === 'error'" @click="tab = 'error'">
               <div class="sd-metric-head">
                 <span class="sd-metric-head-left">
                   <AppIcon name="alert" :size="14" />
@@ -2693,12 +2967,12 @@ onBeforeUnmount(() => {
               </div>
               <strong class="sd-metric-value">{{ errors }}</strong>
               <span class="sd-metric-sub">{{ failedSegmentTasks.length ? `${failedSegmentTasks.length} 个任务可仅重试失败分片` : errors ? '查看失败原因并重试' : '全部任务运行正常' }}</span>
-              <div class="sd-metric-track red"><i :style="{ width: errors > 0 ? '100%' : '0%' }" /></div>
+              <progress class="sd-progress thin error" :value="errors > 0 ? 100 : 0" max="100" aria-hidden="true" />
             </button>
           </section>
 
           <!-- First-Time Onboarding Empty State -->
-          <section v-if="!loading && !all.length && !search && tab === 'active'" class="sd-panel sd-onboarding" aria-label="欢迎引导">
+          <section v-if="!loading && !all.length && !taskSearch && tab === 'active'" class="sd-panel sd-onboarding" aria-label="欢迎引导">
             <span class="sd-empty-icon"><AppIcon name="bolt" :size="24" /></span>
             <h2>欢迎使用 StreamDock</h2>
             <p>集中管理 HLS / M3U8 流媒体、直链文件、RSS 自动追更与 Emby NFO 刮削。</p>
@@ -2731,21 +3005,31 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- Main Task Panel -->
-          <section v-else id="task-panel" class="sd-panel" role="tabpanel" :aria-labelledby="`${tab}-tab`" :aria-busy="loading">
+          <section v-else id="task-panel" class="sd-panel" :class="{ 'mobile-select-mode': taskSelectMode }" role="tabpanel" :aria-labelledby="`${tab}-tab`" :aria-busy="loading">
             <div class="sd-panel-head">
               <div class="sd-segmented" role="tablist" aria-label="任务分类" @keydown="navigateTabs">
-                <button id="active-tab" type="button" role="tab" :tabindex="tab === 'active' ? 0 : -1" :aria-selected="tab === 'active'" :class="{ 'is-active': tab === 'active' }" aria-controls="task-panel" @click="tab = 'active'">
+                <button id="active-tab" type="button" role="tab" :tabindex="tab === 'active' ? 0 : -1" :aria-selected="tab === 'active'" :class="{ 'is-active': tab === 'active' }" @click="tab = 'active'">
                   进行中 <span class="seg-count">{{ active.length }}</span>
                 </button>
-                <button id="done-tab" type="button" role="tab" :tabindex="tab === 'done' ? 0 : -1" :aria-selected="tab === 'done'" :class="{ 'is-active': tab === 'done' }" aria-controls="task-panel" @click="tab = 'done'">
+                <button id="done-tab" type="button" role="tab" :tabindex="tab === 'done' ? 0 : -1" :aria-selected="tab === 'done'" :class="{ 'is-active': tab === 'done' }" @click="tab = 'done'">
                   已完成 <span class="seg-count">{{ complete.length }}</span>
                 </button>
-                <button id="error-tab" type="button" role="tab" :tabindex="tab === 'error' ? 0 : -1" :aria-selected="tab === 'error'" :class="{ 'is-active': tab === 'error', 'is-danger': errors > 0 }" aria-controls="task-panel" @click="tab = 'error'">
+                <button id="error-tab" type="button" role="tab" :tabindex="tab === 'error' ? 0 : -1" :aria-selected="tab === 'error'" :class="{ 'is-active': tab === 'error', 'is-danger': errors > 0 }" @click="tab = 'error'">
                   失败 <span class="seg-count">{{ errors }}</span>
                 </button>
               </div>
 
               <div class="sd-toolbar-right">
+                <button
+                  v-if="visible.length"
+                  type="button"
+                  class="btn btn-sm sd-mobile-select-trigger"
+                  :class="taskSelectMode ? 'btn-soft-accent' : 'btn-secondary'"
+                  :aria-pressed="taskSelectMode"
+                  @click="toggleTaskSelectMode"
+                >
+                  <span>{{ taskSelectMode ? '完成' : '多选' }}</span>
+                </button>
                 <template v-if="tab !== 'done'">
                   <button type="button" class="btn btn-sm btn-secondary" :disabled="!batchTargets('pause').length || batchBusy" @click="batch('pause')">
                     <AppIcon name="pause" :size="13" /><span>全部暂停</span>
@@ -2800,10 +3084,10 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-else-if="!visible.length" class="sd-empty">
-                <span class="sd-empty-icon"><AppIcon :name="search ? 'search' : 'arrow'" :size="22" /></span>
-                <h3>{{ search ? '没有找到相关任务' : tab === 'done' ? '暂无已完成的下载' : tab === 'error' ? '没有失败的任务' : '暂无进行中的任务' }}</h3>
-                <p>{{ search ? '试试其他文件名或链接关键词' : tab === 'done' ? '下载完成的文件会显示在这里' : tab === 'error' ? '下载失败时，可在这里仅重试失败的分片' : '点击右上角「新建下载」添加 M3U8、视频或字幕直链' }}</p>
-                <button v-if="search" type="button" class="btn btn-secondary" @click="search = ''">清除搜索</button>
+                <span class="sd-empty-icon"><AppIcon :name="taskSearch ? 'search' : 'arrow'" :size="22" /></span>
+                <h3>{{ taskSearch ? '没有找到相关任务' : tab === 'done' ? '暂无已完成的下载' : tab === 'error' ? '没有失败的任务' : '暂无进行中的任务' }}</h3>
+                <p>{{ taskSearch ? '试试其他文件名或链接关键词' : tab === 'done' ? '下载完成的文件会显示在这里' : tab === 'error' ? '下载失败时，可在这里仅重试失败的分片' : '点击右上角「新建下载」添加 M3U8、视频或字幕直链' }}</p>
+                <button v-if="taskSearch" type="button" class="btn btn-secondary" @click="taskSearch = ''">清除搜索</button>
                 <button v-else-if="tab === 'active'" type="button" class="btn btn-primary" @click="newDownload('download')">
                   <AppIcon name="plus" :size="15" /><span>新建下载</span>
                 </button>
@@ -2843,9 +3127,13 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div class="sd-progress-row">
-                    <div class="sd-progress-track" role="progressbar" :aria-label="`${name(task)} ${label(task)}`" :aria-valuenow="progress(task)" aria-valuemin="0" aria-valuemax="100">
-                      <div class="sd-progress-fill" :class="{ done: task.status === 'done', error: task.status === 'error', merging: task.phase === 'merging' && task.status === 'resume' }" :style="{ width: `${progress(task)}%` }" />
-                    </div>
+                    <progress
+                      class="sd-progress"
+                      :class="{ done: task.status === 'done', error: task.status === 'error', merging: task.phase === 'merging' && task.status === 'resume' }"
+                      :value="progress(task)"
+                      max="100"
+                      :aria-label="`${name(task)} ${label(task)}`"
+                    />
                     <span class="sd-progress-pct">{{ progress(task) }}%</span>
                   </div>
 
@@ -2979,7 +3267,7 @@ onBeforeUnmount(() => {
                   :aria-current="activeRssSource?.id === src.id ? 'true' : undefined"
                   @click="selectRssSource(src.id)"
                 >
-                  <span class="sd-card-icon" :class="src.lastError ? 'red' : 'blue'" style="width: 30px; height: 30px; border-radius: 8px">
+                  <span class="sd-card-icon sm" :class="src.lastError ? 'red' : 'blue'">
                     <AppIcon name="rss" :size="15" />
                   </span>
                   <span class="sd-rss-source-copy">
@@ -2991,15 +3279,25 @@ onBeforeUnmount(() => {
               </div>
             </aside>
 
-            <section v-if="activeRssSource" class="sd-panel sd-rss-main" aria-label="订阅条目区">
+            <section v-if="activeRssSource" class="sd-panel sd-rss-main" :class="{ 'mobile-select-mode': rssSelectMode }" aria-label="订阅条目区">
               <div class="sd-rss-backbar">
                 <button type="button" class="btn btn-sm btn-secondary" @click="rssDetailOpen = false">
                   <AppIcon name="back" :size="15" /><span>返回订阅源</span>
                 </button>
+                <button
+                  v-if="rssItemsPage?.items.length"
+                  type="button"
+                  class="btn btn-sm sd-mobile-select-trigger"
+                  :class="rssSelectMode ? 'btn-soft-accent' : 'btn-secondary'"
+                  :aria-pressed="rssSelectMode"
+                  @click="toggleRssSelectMode"
+                >
+                  <span>{{ rssSelectMode ? '完成' : '多选' }}</span>
+                </button>
               </div>
 
               <div class="sd-rss-head">
-                <div style="min-width: 0; flex: 1">
+                <div class="sd-rss-head-copy">
                   <div class="sd-rss-titleline">
                     <h2>{{ activeRssSource.name }}</h2>
                     <span class="sd-pill neutral">{{ activeRssSource.mode === 'html' ? 'HTML' : 'RSS' }}</span>
@@ -3029,37 +3327,49 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <p v-if="activeRssSource.lastError" class="form-error" style="margin: 12px 18px 0" role="alert">
+              <p v-if="activeRssSource.lastError" class="form-error form-error-inset" role="alert">
                 最近抓取失败：{{ activeRssSource.lastError }}
               </p>
 
               <div class="sd-rss-controls">
-                <div class="sd-segmented sd-rss-tabs" role="tablist" aria-label="条目状态筛选">
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'all' }" @click="setRssStatusFilter('all')">
+                <fieldset :ref="bindScrollStrip" class="sd-segmented sd-rss-tabs sd-tabs-scroll">
+                  <legend class="sr-only">条目状态筛选</legend>
+                  <button type="button" :aria-pressed="rssStatusFilter === 'all'" :class="{ 'is-active': rssStatusFilter === 'all' }" @click="setRssStatusFilter('all'); scrollTabIntoView($event)">
                     全部 <span class="seg-count">{{ rssItemsPage?.counts.all ?? activeRssSource.totalCount ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'new' }" @click="setRssStatusFilter('new')">
+                  <button type="button" :aria-pressed="rssStatusFilter === 'new'" :class="{ 'is-active': rssStatusFilter === 'new' }" @click="setRssStatusFilter('new'); scrollTabIntoView($event)">
                     新条目 <span class="seg-count">{{ rssItemsPage?.counts.new ?? activeRssSource.unreadCount ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'downloaded' }" @click="setRssStatusFilter('downloaded')">
+                  <button type="button" :aria-pressed="rssStatusFilter === 'downloaded'" :class="{ 'is-active': rssStatusFilter === 'downloaded' }" @click="setRssStatusFilter('downloaded'); scrollTabIntoView($event)">
                     已下载 <span class="seg-count">{{ rssItemsPage?.counts.downloaded ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'ignored' }" @click="setRssStatusFilter('ignored')">
+                  <button type="button" :aria-pressed="rssStatusFilter === 'ignored'" :class="{ 'is-active': rssStatusFilter === 'ignored' }" @click="setRssStatusFilter('ignored'); scrollTabIntoView($event)">
                     已忽略 <span class="seg-count">{{ rssItemsPage?.counts.ignored ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'filtered' }" @click="setRssStatusFilter('filtered')">
+                  <button type="button" :aria-pressed="rssStatusFilter === 'filtered'" :class="{ 'is-active': rssStatusFilter === 'filtered' }" @click="setRssStatusFilter('filtered'); scrollTabIntoView($event)">
                     已过滤 <span class="seg-count">{{ (rssItemsPage?.counts.filtered ?? 0) + (rssItemsPage?.counts.duplicateEpisode ?? 0) }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': rssStatusFilter === 'seed-skipped' }" @click="setRssStatusFilter('seed-skipped')">
+                  <button type="button" :aria-pressed="rssStatusFilter === 'seed-skipped'" :class="{ 'is-active': rssStatusFilter === 'seed-skipped' }" @click="setRssStatusFilter('seed-skipped'); scrollTabIntoView($event)">
                     历史跳过 <span class="seg-count">{{ rssItemsPage?.counts.seedSkipped ?? 0 }}</span>
                   </button>
-                </div>
+                </fieldset>
 
                 <div class="sd-rss-search">
-                  <label class="sd-search" style="min-width: 190px; height: 32px">
-                    <AppIcon name="search" :size="14" />
-                    <input v-model="rssSearch" type="search" placeholder="搜索全量标题或标签…" aria-label="搜索 RSS 条目" />
-                  </label>
+                  <search class="sd-search-landmark">
+                    <label class="sd-search compact">
+                      <AppIcon name="search" :size="14" />
+                      <input
+                        v-model="rssSearch"
+                        type="search"
+                        placeholder="搜索全量标题或标签…"
+                        aria-label="搜索 RSS 条目"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        enterkeyhint="search"
+                      />
+                    </label>
+                  </search>
                   <button type="button" class="btn btn-sm btn-secondary" @click="toggleRssSort">
                     {{ rssSort === 'newest' ? '最新在前' : '最旧在前' }}
                   </button>
@@ -3086,7 +3396,7 @@ onBeforeUnmount(() => {
                 </div>
               </fieldset>
 
-              <p v-if="rssItemsError" class="form-error" style="margin: 12px 18px 0" role="alert">{{ rssItemsError }}</p>
+              <p v-if="rssItemsError" class="form-error form-error-inset" role="alert">{{ rssItemsError }}</p>
 
               <div class="sd-rss-items">
                 <div v-if="rssItemsLoading && !rssItemsPage?.items.length" class="sd-loading-state" role="status">
@@ -3115,10 +3425,12 @@ onBeforeUnmount(() => {
                   :class="{ 'row-selected': rssSelectedGuids.has(item.guid) }"
                 >
                   <div class="sd-rss-item-left">
-                    <label class="task-checkbox" style="margin-top: 2px">
-                      <input type="checkbox" :checked="rssSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleRssGuid(item.guid)" />
-                      <span class="sr-only">选择 {{ item.title }}</span>
-                    </label>
+                    <div class="sd-rss-item-check">
+                      <label class="task-checkbox">
+                        <input type="checkbox" :checked="rssSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleRssGuid(item.guid)" />
+                        <span class="sr-only">选择 {{ item.title }}</span>
+                      </label>
+                    </div>
                     <button
                       :ref="el => bindCoverEl(el, activeRssSource.id, item.guid)"
                       type="button"
@@ -3240,7 +3552,7 @@ onBeforeUnmount(() => {
                   :aria-current="activeWatchSub?.id === sub.id ? 'true' : undefined"
                   @click="selectWatchSub(sub.id)"
                 >
-                  <span class="sd-card-icon" :class="sub.kind === 'author' ? 'blue' : 'purple'" style="width: 30px; height: 30px; border-radius: 8px">
+                  <span class="sd-card-icon sm" :class="sub.kind === 'author' ? 'blue' : 'purple'">
                     <AppIcon :name="sub.kind === 'author' ? 'star' : 'search'" :size="15" />
                   </span>
                   <span class="sd-rss-source-copy">
@@ -3252,15 +3564,25 @@ onBeforeUnmount(() => {
               </div>
             </aside>
 
-            <section v-if="activeWatchSub" class="sd-panel sd-rss-main" aria-label="追更详情与查漏">
+            <section v-if="activeWatchSub" class="sd-panel sd-rss-main" :class="{ 'mobile-select-mode': watchSelectMode }" aria-label="追更详情与查漏">
               <div class="sd-rss-backbar">
                 <button type="button" class="btn btn-sm btn-secondary" @click="watchDetailOpen = false">
                   <AppIcon name="back" :size="15" /><span>返回追更列表</span>
                 </button>
+                <button
+                  v-if="visibleWatchItems.length"
+                  type="button"
+                  class="btn btn-sm sd-mobile-select-trigger"
+                  :class="watchSelectMode ? 'btn-soft-accent' : 'btn-secondary'"
+                  :aria-pressed="watchSelectMode"
+                  @click="toggleWatchSelectMode"
+                >
+                  <span>{{ watchSelectMode ? '完成' : '多选' }}</span>
+                </button>
               </div>
 
               <div class="sd-rss-head">
-                <div style="min-width: 0; flex: 1">
+                <div class="sd-rss-head-copy">
                   <div class="sd-rss-titleline">
                     <h2>{{ activeWatchSub.name }}</h2>
                     <span class="sd-pill" :class="activeWatchSub.kind === 'author' ? 'blue' : 'purple'">{{ activeWatchSub.kind === 'author' ? '作者追更' : activeWatchSub.matchLogic === 'all' ? '关键字 (全部命中)' : '关键字 (任意命中)' }}</span>
@@ -3309,9 +3631,13 @@ onBeforeUnmount(() => {
                     <span>补全全部缺失 ({{ watchAudit.missing }})</span>
                   </button>
                 </div>
-                <div class="sd-progress-track">
-                  <div class="sd-progress-fill" :class="{ done: watchAudit.missing === 0 }" :style="{ width: `${watchAudit.completenessPct}%` }" />
-                </div>
+                <progress
+                  class="sd-progress"
+                  :class="{ done: watchAudit.missing === 0 }"
+                  :value="watchAudit.completenessPct"
+                  max="100"
+                  :aria-label="`${activeWatchSub.name} 收集完整度`"
+                />
                 <p
                   v-if="watchAudit.scannedDirs || watchAudit.upstreamSources"
                   class="field-help"
@@ -3324,26 +3650,27 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="sd-rss-controls">
-                <div class="sd-segmented sd-rss-tabs" role="tablist" aria-label="追更状态筛选">
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'missing', 'is-danger': (watchAudit?.missing || 0) > 0 }" @click="watchStatusFilter = 'missing'">
+                <fieldset :ref="bindScrollStrip" class="sd-segmented sd-rss-tabs sd-tabs-scroll">
+                  <legend class="sr-only">追更状态筛选</legend>
+                  <button type="button" :aria-pressed="watchStatusFilter === 'missing'" :class="{ 'is-active': watchStatusFilter === 'missing', 'is-danger': (watchAudit?.missing || 0) > 0 }" @click="watchStatusFilter = 'missing'; scrollTabIntoView($event)">
                     缺失 <span class="seg-count">{{ watchAudit?.missing ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'maybe_owned' }" @click="watchStatusFilter = 'maybe_owned'">
+                  <button type="button" :aria-pressed="watchStatusFilter === 'maybe_owned'" :class="{ 'is-active': watchStatusFilter === 'maybe_owned' }" @click="watchStatusFilter = 'maybe_owned'; scrollTabIntoView($event)">
                     疑似已有 <span class="seg-count">{{ watchAudit?.maybeOwned ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'downloading' }" @click="watchStatusFilter = 'downloading'">
+                  <button type="button" :aria-pressed="watchStatusFilter === 'downloading'" :class="{ 'is-active': watchStatusFilter === 'downloading' }" @click="watchStatusFilter = 'downloading'; scrollTabIntoView($event)">
                     队列中 <span class="seg-count">{{ watchAudit?.downloading ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'owned' }" @click="watchStatusFilter = 'owned'">
+                  <button type="button" :aria-pressed="watchStatusFilter === 'owned'" :class="{ 'is-active': watchStatusFilter === 'owned' }" @click="watchStatusFilter = 'owned'; scrollTabIntoView($event)">
                     已拥有 <span class="seg-count">{{ watchAudit?.owned ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'ignored' }" @click="watchStatusFilter = 'ignored'">
+                  <button type="button" :aria-pressed="watchStatusFilter === 'ignored'" :class="{ 'is-active': watchStatusFilter === 'ignored' }" @click="watchStatusFilter = 'ignored'; scrollTabIntoView($event)">
                     已忽略 <span class="seg-count">{{ watchAudit?.ignored ?? 0 }}</span>
                   </button>
-                  <button type="button" :class="{ 'is-active': watchStatusFilter === 'all' }" @click="watchStatusFilter = 'all'">
+                  <button type="button" :aria-pressed="watchStatusFilter === 'all'" :class="{ 'is-active': watchStatusFilter === 'all' }" @click="watchStatusFilter = 'all'; scrollTabIntoView($event)">
                     全部 <span class="seg-count">{{ watchAudit?.total ?? 0 }}</span>
                   </button>
-                </div>
+                </fieldset>
               </div>
 
               <fieldset v-if="visibleWatchItems.length" class="sd-panel-toolbar" :class="{ 'has-selection': watchSelectedGuids.size }">
@@ -3366,7 +3693,7 @@ onBeforeUnmount(() => {
                 </div>
               </fieldset>
 
-              <p v-if="watchAuditError" class="form-error" style="margin: 12px 18px 0" role="alert">{{ watchAuditError }}</p>
+              <p v-if="watchAuditError" class="form-error form-error-inset" role="alert">{{ watchAuditError }}</p>
 
               <div class="sd-rss-items">
                 <div v-if="watchAuditLoading" class="sd-loading-state" role="status">
@@ -3391,10 +3718,12 @@ onBeforeUnmount(() => {
                   :class="{ 'row-selected': watchSelectedGuids.has(item.guid) }"
                 >
                   <div class="sd-rss-item-left">
-                    <label class="task-checkbox" style="margin-top: 2px">
-                      <input type="checkbox" :checked="watchSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleWatchGuid(item.guid)" />
-                      <span class="sr-only">选择 {{ item.title }}</span>
-                    </label>
+                    <div class="sd-rss-item-check">
+                      <label class="task-checkbox">
+                        <input type="checkbox" :checked="watchSelectedGuids.has(item.guid)" :aria-label="`选择 ${item.title}`" @change="toggleWatchGuid(item.guid)" />
+                        <span class="sr-only">选择 {{ item.title }}</span>
+                      </label>
+                    </div>
                     <button
                       :ref="el => bindCoverEl(el, item.sourceId, item.guid)"
                       type="button"
@@ -3526,9 +3855,13 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="scrapeJob.total > 0" class="sd-progress-row">
-              <div class="sd-progress-track" role="progressbar" :aria-valuenow="scrapeJob.done" aria-valuemin="0" :aria-valuemax="scrapeJob.total">
-                <div class="sd-progress-fill" :class="{ done: scrapeJob.status === 'done', error: scrapeJob.status === 'error' }" :style="{ width: `${scrapePercent}%` }" />
-              </div>
+              <progress
+                class="sd-progress"
+                :class="{ done: scrapeJob.status === 'done', error: scrapeJob.status === 'error' }"
+                :value="scrapeJob.done"
+                :max="scrapeJob.total"
+                aria-label="后台刮削进度"
+              />
               <span class="sd-progress-pct">{{ scrapePercent }}%</span>
             </div>
 
@@ -3574,7 +3907,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="sd-dir-list">
                 <div v-for="(_dir, idx) in scrapeScanDirs" :key="idx" class="sd-dir-row">
-                  <input :id="`scrape-scan-dir-${idx}`" v-model="scrapeScanDirs[idx]" placeholder="/media/downloads" :aria-label="`扫描目录 ${idx + 1}`" />
+                  <input :id="`scrape-scan-dir-${idx}`" v-model="scrapeScanDirs[idx]" placeholder="/media/downloads" :aria-label="`扫描目录 ${idx + 1}`" autocorrect="off" autocapitalize="none" spellcheck="false" />
                   <button v-if="scrapeScanDirs.length > 1" type="button" class="icon-btn" :disabled="scrapeScanBusy || scrapeRunBusy" aria-label="删除该扫描目录" @click="removeScrapeScanDir(idx)">
                     <AppIcon name="close" :size="15" />
                   </button>
@@ -3625,14 +3958,14 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                   <div class="sd-source-fields">
-                    <input :id="`scrape-source-url-${idx}`" v-model="src.url" type="url" :placeholder="src.type === 'wordpress' ? 'https://example.com（站点域名）' : 'https://example.com/rss.xml'" :aria-label="`数据源 ${idx + 1} 地址`" />
-                    <input v-model="src.referer" type="url" placeholder="Referer（可选，留空自动）" :aria-label="`数据源 ${idx + 1} Referer`" />
+                    <input :id="`scrape-source-url-${idx}`" v-model="src.url" type="url" :placeholder="src.type === 'wordpress' ? 'https://example.com（站点域名）' : 'https://example.com/rss.xml'" :aria-label="`数据源 ${idx + 1} 地址`" autocorrect="off" autocapitalize="none" spellcheck="false" />
+                    <input v-model="src.referer" type="url" placeholder="Referer（可选，留空自动）" :aria-label="`数据源 ${idx + 1} Referer`" autocorrect="off" autocapitalize="none" spellcheck="false" />
                   </div>
                 </div>
               </div>
 
               <label class="field-label" for="scrape-min-score">高置信阈值 (0–100)</label>
-              <input id="scrape-min-score" v-model.number="scrapeMinScore" type="number" min="0" max="100" />
+              <input id="scrape-min-score" v-model.number="scrapeMinScore" type="number" inputmode="numeric" min="0" max="100" />
 
               <label class="check-field">
                 <input v-model="scrapeRecursive" type="checkbox" />
@@ -3741,12 +4074,13 @@ onBeforeUnmount(() => {
                 </p>
               </div>
 
-              <div class="sd-segmented" role="tablist" aria-label="刮削筛选">
-                <button type="button" :class="{ 'is-active': scrapeFilter === 'all' }" @click="scrapeFilter = 'all'">全部 <span class="seg-count">{{ scrapeScanResult.items.length }}</span></button>
-                <button type="button" :class="{ 'is-active': scrapeFilter === 'matched' }" @click="scrapeFilter = 'matched'">高置信 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'matched').length }}</span></button>
-                <button type="button" :class="{ 'is-active': scrapeFilter === 'low' }" @click="scrapeFilter = 'low'">待确认 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'low-confidence').length }}</span></button>
-                <button type="button" :class="{ 'is-active': scrapeFilter === 'unmatched' }" @click="scrapeFilter = 'unmatched'">其他 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'unmatched' || i.status === 'skipped-nfo').length }}</span></button>
-              </div>
+              <fieldset :ref="bindScrollStrip" class="sd-segmented sd-tabs-scroll">
+                <legend class="sr-only">刮削筛选</legend>
+                <button type="button" :aria-pressed="scrapeFilter === 'all'" :class="{ 'is-active': scrapeFilter === 'all' }" @click="scrapeFilter = 'all'; scrollTabIntoView($event)">全部 <span class="seg-count">{{ scrapeScanResult.items.length }}</span></button>
+                <button type="button" :aria-pressed="scrapeFilter === 'matched'" :class="{ 'is-active': scrapeFilter === 'matched' }" @click="scrapeFilter = 'matched'; scrollTabIntoView($event)">高置信 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'matched').length }}</span></button>
+                <button type="button" :aria-pressed="scrapeFilter === 'low'" :class="{ 'is-active': scrapeFilter === 'low' }" @click="scrapeFilter = 'low'; scrollTabIntoView($event)">待确认 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'low-confidence').length }}</span></button>
+                <button type="button" :aria-pressed="scrapeFilter === 'unmatched'" :class="{ 'is-active': scrapeFilter === 'unmatched' }" @click="scrapeFilter = 'unmatched'; scrollTabIntoView($event)">其他 <span class="seg-count">{{ scrapeScanResult.items.filter(i => i.status === 'unmatched' || i.status === 'skipped-nfo').length }}</span></button>
+              </fieldset>
             </div>
 
             <div v-if="scrapeScanResult.sourceSummaries?.length" class="sd-source-summary-row">
@@ -3824,10 +4158,10 @@ onBeforeUnmount(() => {
               <h1>系统设置</h1>
               <p>服务端落盘策略、并发引擎、网络代理与外观偏好</p>
             </div>
-            <div class="sd-segmented" role="tablist" aria-label="设置分类" @keydown="navigateSettingsTabs">
-              <button id="settings-download-tab" type="button" role="tab" :tabindex="settingsTab === 'download' ? 0 : -1" :aria-selected="settingsTab === 'download'" :class="{ 'is-active': settingsTab === 'download' }" @click="settingsTab = 'download'">下载与合并</button>
-              <button id="settings-network-tab" type="button" role="tab" :tabindex="settingsTab === 'network' ? 0 : -1" :aria-selected="settingsTab === 'network'" :class="{ 'is-active': settingsTab === 'network' }" @click="settingsTab = 'network'">网络与脚本</button>
-              <button id="settings-appearance-tab" type="button" role="tab" :tabindex="settingsTab === 'appearance' ? 0 : -1" :aria-selected="settingsTab === 'appearance'" :class="{ 'is-active': settingsTab === 'appearance' }" @click="settingsTab = 'appearance'">外观与会话</button>
+            <div :ref="bindScrollStrip" class="sd-segmented sd-tabs-scroll" role="tablist" aria-label="设置分类" @keydown="navigateSettingsTabs">
+              <button id="settings-download-tab" type="button" role="tab" :tabindex="settingsTab === 'download' ? 0 : -1" :aria-selected="settingsTab === 'download'" :class="{ 'is-active': settingsTab === 'download' }" @click="settingsTab = 'download'; scrollTabIntoView($event)">下载与合并</button>
+              <button id="settings-network-tab" type="button" role="tab" :tabindex="settingsTab === 'network' ? 0 : -1" :aria-selected="settingsTab === 'network'" :class="{ 'is-active': settingsTab === 'network' }" @click="settingsTab = 'network'; scrollTabIntoView($event)">网络与脚本</button>
+              <button id="settings-appearance-tab" type="button" role="tab" :tabindex="settingsTab === 'appearance' ? 0 : -1" :aria-selected="settingsTab === 'appearance'" :class="{ 'is-active': settingsTab === 'appearance' }" @click="settingsTab = 'appearance'; scrollTabIntoView($event)">外观与会话</button>
             </div>
           </div>
 
@@ -3845,22 +4179,22 @@ onBeforeUnmount(() => {
                 </div>
 
                 <label class="field-label" for="save-dir">文件保存目录</label>
-                <input id="save-dir" v-model="config.saveDir" required />
+                <input id="save-dir" v-model="config.saveDir" autocorrect="off" autocapitalize="none" spellcheck="false" required />
                 <p class="field-help">运行下载器的服务端目录路径。</p>
 
                 <div class="form-grid" style="margin-top: 12px">
                   <div>
                     <label class="field-label" style="margin-top: 0" for="threads">每任务并发分片</label>
-                    <input id="threads" v-model.number="config.threadNum" type="number" min="1" max="16" required />
+                    <input id="threads" v-model.number="config.threadNum" type="number" inputmode="numeric" min="1" max="16" required />
                   </div>
                   <div>
                     <label class="field-label" style="margin-top: 0" for="parallel">同时下载任务</label>
-                    <input id="parallel" v-model.number="config.maxDownloads" type="number" min="1" max="5" required />
+                    <input id="parallel" v-model.number="config.maxDownloads" type="number" inputmode="numeric" min="1" max="5" required />
                   </div>
                 </div>
 
                 <label class="field-label" for="default-headers">默认请求头</label>
-                <textarea id="default-headers" v-model="config.headers" rows="3" class="mono" placeholder="Referer: https://example.com/&#10;Cookie: ..." spellcheck="false" />
+                <textarea id="default-headers" v-model="config.headers" rows="3" class="mono" placeholder="Referer: https://example.com/&#10;Cookie: ..." autocorrect="off" autocapitalize="none" spellcheck="false" />
                 <p class="field-help">所有新任务共享；单个任务填写的同名请求头优先。</p>
               </section>
 
@@ -3876,10 +4210,10 @@ onBeforeUnmount(() => {
                 </div>
 
                 <label class="field-label" for="ffmpeg">FFmpeg 路径 <span class="field-note">留空使用系统 PATH</span></label>
-                <input id="ffmpeg" v-model="config.ffmpegPath" placeholder="ffmpeg" />
+                <input id="ffmpeg" v-model="config.ffmpegPath" placeholder="ffmpeg" autocorrect="off" autocapitalize="none" spellcheck="false" />
 
                 <label class="field-label" for="merge-timeout">合并无进展超时（秒）</label>
-                <input id="merge-timeout" v-model.number="config.mergeTimeout" type="number" min="15" max="3600" required />
+                <input id="merge-timeout" v-model.number="config.mergeTimeout" type="number" inputmode="numeric" min="15" max="3600" required />
 
                 <label class="check-field">
                   <input v-model="config.delCache" type="checkbox" />
@@ -3910,11 +4244,11 @@ onBeforeUnmount(() => {
 
                   <template v-if="config.proxyMode === 'custom'">
                     <label class="field-label" for="proxy-url">代理地址</label>
-                    <input id="proxy-url" v-model="config.proxyUrl" type="url" placeholder="http://127.0.0.1:7890" required />
+                    <input id="proxy-url" v-model="config.proxyUrl" type="url" placeholder="http://127.0.0.1:7890" autocorrect="off" autocapitalize="none" spellcheck="false" required />
                   </template>
 
                   <label class="field-label" for="no-proxy">绕过代理列表 (No Proxy) <span class="field-note">可选，逗号分隔</span></label>
-                  <input id="no-proxy" v-model="config.noProxy" placeholder="localhost,127.0.0.1,.local" />
+                  <input id="no-proxy" v-model="config.noProxy" placeholder="localhost,127.0.0.1,.local" autocorrect="off" autocapitalize="none" spellcheck="false" />
                 </div>
 
                 <div class="sd-inset-box">
@@ -3942,20 +4276,20 @@ onBeforeUnmount(() => {
 
               <div class="sd-choice-grid">
                 <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'system'" @click="setThemeMode('system')">
-                  <strong>跟随系统</strong>
+                  <strong><span>跟随系统</span><span class="sd-pill neutral">当前{{ systemDark ? '深色' : '浅色' }}</span></strong>
                   <p>自动匹配操作系统深浅色偏好。</p>
                 </button>
                 <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'light'" @click="setThemeMode('light')">
-                  <strong>浅色模式</strong>
+                  <strong><span>浅色模式</span></strong>
                   <p>明亮高清晰日间原生工作台。</p>
                 </button>
                 <button type="button" class="sd-choice-card" :aria-pressed="themeMode === 'dark'" @click="setThemeMode('dark')">
-                  <strong>深色模式</strong>
+                  <strong><span>深色模式</span></strong>
                   <p>低眩光暗色画布，夜间更护眼。</p>
                 </button>
               </div>
 
-              <div v-if="token" class="sd-inset-box" style="margin-top: 16px; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap">
+              <div v-if="token" class="sd-inset-box row" style="margin-top: 16px">
                 <div>
                   <strong>当前浏览器登录状态</strong>
                   <p style="margin-top: 2px">退出后会清除此浏览器保存的访问密码，并要求重新验证。</p>
@@ -3964,6 +4298,8 @@ onBeforeUnmount(() => {
                   <AppIcon name="logout" :size="15" /><span>退出登录</span>
                 </button>
               </div>
+
+              <p class="field-help" style="margin-top: 14px">StreamDock v{{ appVersion }}</p>
             </div>
 
             <div v-if="settingsTab !== 'appearance'" class="sd-savebar">
@@ -3996,9 +4332,6 @@ onBeforeUnmount(() => {
         <span>追更</span>
         <span v-if="watchMissingTotal" class="sd-mobile-badge">{{ watchMissingTotal }}</span>
       </button>
-      <button type="button" class="sd-mobile-tab primary-fab" :aria-current="newDownloadOpen ? 'page' : undefined" aria-label="新建下载" @click="newDownload('download')">
-        <span class="sd-mobile-fab-circle"><AppIcon name="plus" :size="20" /></span>
-      </button>
       <button type="button" class="sd-mobile-tab" :aria-current="view === 'scrape' && !newDownloadOpen ? 'page' : undefined" @click="closeModal(); view = 'scrape'">
         <AppIcon name="film" :size="20" />
         <span>刮削</span>
@@ -4010,21 +4343,37 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
-    <!-- Toast Notification -->
-    <div v-if="notice" class="sd-toast" :class="{ error: noticeError }" role="status">
-      <AppIcon :name="noticeError ? 'alert' : 'check'" :size="17" />
-      <span>{{ notice }}</span>
-      <button type="button" class="icon-btn" style="width: 24px; height: 24px" aria-label="关闭提示" @click="notice = ''">
-        <AppIcon name="close" :size="14" />
-      </button>
-    </div>
+    <!-- Top-Layer Toast Notification Region (popover="manual" + persistent live region) -->
+    <section class="sd-toast-region" aria-label="通知">
+      <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ liveAnnouncement }}</p>
+      <div
+        ref="toastRef"
+        class="sd-toast"
+        :class="{ error: noticeError }"
+        popover="manual"
+      >
+        <AppIcon :name="noticeError ? 'alert' : 'check'" :size="17" />
+        <span>{{ notice }}</span>
+        <button type="button" class="icon-btn sd-toast-close" aria-label="关闭提示" @click="dismissNotice">
+          <AppIcon name="close" :size="15" />
+        </button>
+      </div>
+    </section>
 
-    <!-- Cover Lightbox Preview -->
-    <div v-if="coverPreview" class="sd-lightbox" role="dialog" aria-modal="true" :aria-label="coverPreview.title">
-      <button type="button" class="sd-lightbox-backdrop" aria-label="关闭封面预览" @click="closeCoverPreview" />
-      <div class="sd-lightbox-card">
+    <!-- Cover Lightbox Preview (Native Top-Layer Dialog) -->
+    <dialog
+      ref="lightboxRef"
+      class="sd-dialog sd-lightbox-dialog"
+      closedby="any"
+      aria-labelledby="sd-lightbox-title"
+      @cancel.prevent="closeCoverPreview"
+      @close="coverPreview = null"
+      @pointerdown="onDialogPointerDown($event, lightboxRef, true)"
+      @pointerup="onDialogPointerUp($event, lightboxRef, true, closeCoverPreview)"
+    >
+      <div v-if="coverPreview" class="sd-lightbox-card">
         <div class="sd-lightbox-head">
-          <strong>{{ coverPreview.title }}</strong>
+          <h1 id="sd-lightbox-title">{{ coverPreview.title }}</h1>
           <button type="button" class="icon-btn" aria-label="关闭封面预览" @click="closeCoverPreview">
             <AppIcon name="close" :size="18" />
           </button>
@@ -4041,20 +4390,22 @@ onBeforeUnmount(() => {
             <AppIcon name="link" :size="13" /><span>打开原页面</span>
           </a>
           <span v-else />
-          <button type="button" class="btn btn-sm btn-primary" @click="closeCoverPreview">关闭</button>
+          <button type="button" class="btn btn-sm btn-primary" autofocus @click="closeCoverPreview">关闭</button>
         </div>
       </div>
-    </div>
+    </dialog>
 
     <!-- Modals & Right Slide-Over Inspector Drawer -->
     <dialog
       ref="modalRef"
       class="sd-dialog"
       :class="[detailsUrl ? 'sd-drawer' : 'sd-modal', { compact: loginOpen || removeTasks.length > 0 || !!rssDeleteSource || !!watchDeleteSub }]"
-      :aria-label="loginOpen ? '服务访问密码' : newDownloadOpen ? entryTitle : detailsUrl ? '下载详情' : editTask ? '修改请求头' : rssEditorOpen ? (rssEditingSource ? '编辑订阅源' : '添加 RSS 订阅源') : rssDeleteSource ? '删除订阅源' : watchEditorOpen ? (watchEditingSub ? '编辑追更订阅' : '新建追更订阅') : watchDeleteSub ? '删除追更订阅' : '移除任务'"
+      :closedby="loginOpen ? 'none' : 'any'"
+      aria-labelledby="sd-dialog-title"
       @cancel.prevent="closeModal"
-      @keydown.esc.prevent="closeModal"
-      @click="($event.target === modalRef) && closeModal()"
+      @close="onModalNativeClose"
+      @pointerdown="onDialogPointerDown($event, modalRef, !loginOpen)"
+      @pointerup="onDialogPointerUp($event, modalRef, !loginOpen, closeModal)"
     >
       <form v-if="modalOpen" class="sd-dialog-surface" @submit.prevent="modalSubmit">
         <div class="sd-dialog-head">
@@ -4063,7 +4414,7 @@ onBeforeUnmount(() => {
               <AppIcon :name="loginOpen ? 'lock' : newDownloadOpen ? (entryMode === 'extract' ? 'link' : 'plus') : detailsUrl ? 'grid' : editTask ? 'edit' : rssEditorOpen ? 'rss' : watchEditorOpen ? 'star' : 'trash'" :size="18" />
             </span>
             <div>
-              <h2>{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片详情') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : watchEditorOpen ? (watchEditingSub ? `编辑追更：${watchEditingSub.name}` : '新建追更订阅') : watchDeleteSub ? `删除追更「${watchDeleteSub.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h2>
+              <h1 id="sd-dialog-title">{{ loginOpen ? '连接 StreamDock' : newDownloadOpen ? entryTitle : detailsUrl ? (detailsTask && isFile(detailsTask) ? '文件详情' : '下载分片详情') : editTask ? '修改请求头并继续' : rssEditorOpen ? (rssEditingSource ? `编辑订阅源：${rssEditingSource.name}` : '添加 RSS 订阅源') : rssDeleteSource ? `删除订阅源「${rssDeleteSource.name}」？` : watchEditorOpen ? (watchEditingSub ? `编辑追更：${watchEditingSub.name}` : '新建追更订阅') : watchDeleteSub ? `删除追更「${watchDeleteSub.name}」？` : removeTasks.length > 1 ? `移除所选 ${removeTasks.length} 个任务？` : '移除这个任务？' }}</h1>
               <p>{{ loginOpen ? '输入访问密码以解锁工作台' : newDownloadOpen ? (entryMode === 'extract' ? '先查找网页媒体，再勾选需要下载的内容' : '粘贴资源地址或平台分享文本，支持批量添加') : detailsUrl ? '实时查看切片状态与任务诊断' : editTask ? '更新访问凭据，保留已下载的分片缓存' : rssEditorOpen ? '拉取完整订阅列表并配置规则过滤与自动 NFO' : rssDeleteSource ? '将清理该订阅源及其全部缓存条目' : watchEditorOpen ? '支持多作者（含别名）与多关键字追更，默认新片自动下载' : watchDeleteSub ? '仅移除追更规则，不会删除已下载的本地视频' : '选择需要清理的内容，成品文件默认保留' }}</p>
             </div>
           </div>
@@ -4077,7 +4428,7 @@ onBeforeUnmount(() => {
           <template v-if="loginOpen">
             <p class="field-help" style="margin-top: 0; margin-bottom: 12px">服务已启用密码保护。勾选下方选项后，同一浏览器下次打开无需重复输入。</p>
             <label class="field-label" for="password">访问密码</label>
-            <input id="password" v-model="password" type="password" autocomplete="current-password" required autofocus />
+            <input id="password" v-model="password" type="password" autocomplete="current-password" enterkeyhint="done" required autofocus />
             <label class="check-field">
               <input v-model="rememberLogin" type="checkbox" />
               <span>在此浏览器记住登录状态<small>取消勾选则仅在当前标签页会话有效。</small></span>
@@ -4086,16 +4437,17 @@ onBeforeUnmount(() => {
 
           <!-- New Download / Web Extract -->
           <template v-else-if="newDownloadOpen">
-            <div class="sd-segmented full-width">
+            <fieldset class="sd-segmented full-width">
+              <legend class="sr-only">添加方式</legend>
               <button type="button" :class="{ 'is-active': entryMode === 'download' }" :aria-pressed="entryMode === 'download'" @click="switchEntry('download')">直链 / 分享链接</button>
               <button type="button" :class="{ 'is-active': entryMode === 'extract' }" :aria-pressed="entryMode === 'extract'" @click="switchEntry('extract')">网页提取</button>
-            </div>
+            </fieldset>
 
             <div class="sd-input-caption">
               <label for="urls">{{ entryMode === 'extract' ? '网页或分享链接' : '下载链接' }} <span class="field-note">{{ entryMode === 'extract' ? '最多 20 个网页' : '一行一个，最多 100 个' }}</span></label>
               <span v-if="lines.length" class="sd-pill blue">{{ lines.length }} 个链接</span>
             </div>
-            <textarea id="urls" ref="inputRef" v-model="urls" rows="4" class="mono" :placeholder="entryMode === 'extract' ? 'https://example.com/watch/123' : 'https://example.com/index.m3u8'" :disabled="extractBusy" required spellcheck="false" autocapitalize="off" />
+            <textarea id="urls" ref="inputRef" v-model="urls" rows="4" class="mono" :placeholder="entryMode === 'extract' ? 'https://example.com/watch/123' : 'https://example.com/index.m3u8'" :disabled="extractBusy" required autocorrect="off" autocapitalize="none" spellcheck="false" />
 
             <template v-if="entryMode === 'download'">
               <div class="form-grid" style="margin-top: 12px">
@@ -4176,10 +4528,10 @@ onBeforeUnmount(() => {
             </button>
             <div v-show="advanced" id="request-options" style="margin-top: 10px">
               <label class="field-label" for="referer">来源页 Referer</label>
-              <input id="referer" v-model="source" type="url" :placeholder="originHint" />
+              <input id="referer" v-model="source" type="url" :placeholder="originHint" autocorrect="off" autocapitalize="none" spellcheck="false" />
               <p class="field-help">有防盗链时填视频的实际播放页面；留空使用资源域名。</p>
               <label class="field-label" for="headers">附加请求头</label>
-              <textarea id="headers" v-model="headers" class="mono" rows="3" placeholder="Cookie: ...&#10;User-Agent: ..." spellcheck="false" />
+              <textarea id="headers" v-model="headers" class="mono" rows="3" placeholder="Cookie: ...&#10;User-Agent: ..." autocorrect="off" autocapitalize="none" spellcheck="false" />
               <p class="field-help">支持每行「名称: 值」或 JSON，同名字段覆盖默认设置。</p>
             </div>
           </template>
@@ -4212,10 +4564,10 @@ onBeforeUnmount(() => {
             <template v-else>
               <fieldset class="sd-segmented full-width">
                 <legend class="sr-only">筛选分片</legend>
-                <button type="button" :class="{ 'is-active': segmentFilter === 'all' }" @click="filterSegments('all')">全部</button>
-                <button type="button" :class="{ 'is-active': segmentFilter === 'done' }" @click="filterSegments('done')">已完成 {{ segmentCounts.done }}</button>
-                <button type="button" :class="{ 'is-active': segmentFilter === 'error', 'is-danger': segmentCounts.error > 0 }" @click="filterSegments('error')">失败 {{ segmentCounts.error }}</button>
-                <button type="button" :class="{ 'is-active': segmentFilter === 'pending' }" @click="filterSegments('pending')">未完成 {{ segmentCounts.pending }}</button>
+                <button type="button" :aria-pressed="segmentFilter === 'all'" :class="{ 'is-active': segmentFilter === 'all' }" @click="filterSegments('all')">全部</button>
+                <button type="button" :aria-pressed="segmentFilter === 'done'" :class="{ 'is-active': segmentFilter === 'done' }" @click="filterSegments('done')">已完成 {{ segmentCounts.done }}</button>
+                <button type="button" :aria-pressed="segmentFilter === 'error'" :class="{ 'is-active': segmentFilter === 'error', 'is-danger': segmentCounts.error > 0 }" @click="filterSegments('error')">失败 {{ segmentCounts.error }}</button>
+                <button type="button" :aria-pressed="segmentFilter === 'pending'" :class="{ 'is-active': segmentFilter === 'pending' }" @click="filterSegments('pending')">未完成 {{ segmentCounts.pending }}</button>
               </fieldset>
 
               <p v-if="segmentError" class="form-error" role="alert">{{ segmentError }}</p>
@@ -4262,10 +4614,10 @@ onBeforeUnmount(() => {
 
           <!-- RSS Source 3-Tab Editor -->
           <template v-else-if="rssEditorOpen">
-            <div class="sd-segmented full-width" role="tablist" aria-label="订阅源设置标签" style="margin-bottom: 14px">
-              <button type="button" role="tab" :aria-selected="rssEditorTab === 'basic'" :class="{ 'is-active': rssEditorTab === 'basic' }" @click="rssEditorTab = 'basic'">基本</button>
-              <button type="button" role="tab" :aria-selected="rssEditorTab === 'filter'" :class="{ 'is-active': rssEditorTab === 'filter' }" @click="rssEditorTab = 'filter'">过滤</button>
-              <button type="button" role="tab" :aria-selected="rssEditorTab === 'advanced'" :class="{ 'is-active': rssEditorTab === 'advanced' }" @click="rssEditorTab = 'advanced'">高级与 NFO</button>
+            <div class="sd-segmented full-width" role="tablist" aria-label="订阅源设置标签" style="margin-bottom: 14px" @keydown="navigateRssEditorTabs">
+              <button id="rss-editor-basic-tab" type="button" role="tab" :tabindex="rssEditorTab === 'basic' ? 0 : -1" :aria-selected="rssEditorTab === 'basic'" :class="{ 'is-active': rssEditorTab === 'basic' }" @click="rssEditorTab = 'basic'">基本</button>
+              <button id="rss-editor-filter-tab" type="button" role="tab" :tabindex="rssEditorTab === 'filter' ? 0 : -1" :aria-selected="rssEditorTab === 'filter'" :class="{ 'is-active': rssEditorTab === 'filter' }" @click="rssEditorTab = 'filter'">过滤</button>
+              <button id="rss-editor-advanced-tab" type="button" role="tab" :tabindex="rssEditorTab === 'advanced' ? 0 : -1" :aria-selected="rssEditorTab === 'advanced'" :class="{ 'is-active': rssEditorTab === 'advanced' }" @click="rssEditorTab = 'advanced'">高级与 NFO</button>
             </div>
 
             <template v-if="rssEditorTab === 'basic'">
@@ -4277,7 +4629,7 @@ onBeforeUnmount(() => {
 
               <label class="field-label" for="rss-form-url">订阅地址</label>
               <div class="sd-rss-validate-row">
-                <input id="rss-form-url" v-model="rssForm.url" type="url" placeholder="https://example.com/rss.xml" required />
+                <input id="rss-form-url" v-model="rssForm.url" type="url" placeholder="https://example.com/rss.xml" autocorrect="off" autocapitalize="none" spellcheck="false" required />
                 <button type="button" class="btn btn-secondary" :disabled="!rssForm.url.trim() || rssValidateBusy || modalBusy" @click="validateRssUrl">
                   <span v-if="rssValidateBusy" class="spinner mini" />
                   <span>{{ rssValidateBusy ? '验证中…' : '验证并预览' }}</span>
@@ -4444,10 +4796,11 @@ onBeforeUnmount(() => {
 
           <!-- Watch Subscription Editor -->
           <template v-else-if="watchEditorOpen">
-            <div class="sd-segmented full-width" style="margin-bottom: 14px">
-              <button type="button" :class="{ 'is-active': watchForm.kind === 'author' }" @click="watchForm.kind = 'author'; searchWatchAuthors(watchAuthorQuery)">作者追更</button>
-              <button type="button" :class="{ 'is-active': watchForm.kind === 'keyword' }" @click="watchForm.kind = 'keyword'">多关键字追更</button>
-            </div>
+            <fieldset class="sd-segmented full-width" style="margin-bottom: 14px">
+              <legend class="sr-only">追更类型</legend>
+              <button type="button" :aria-pressed="watchForm.kind === 'author'" :class="{ 'is-active': watchForm.kind === 'author' }" @click="watchForm.kind = 'author'; searchWatchAuthors(watchAuthorQuery)">作者追更</button>
+              <button type="button" :aria-pressed="watchForm.kind === 'keyword'" :class="{ 'is-active': watchForm.kind === 'keyword' }" @click="watchForm.kind = 'keyword'">多关键字追更</button>
+            </fieldset>
 
             <template v-if="watchForm.kind === 'author'">
               <label class="field-label" for="watch-author-search">从已有订阅源搜索作者 <span class="field-note">点击快速填入</span></label>
@@ -4566,7 +4919,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-else class="sd-dialog-foot">
-          <button v-if="!loginOpen" type="button" class="btn btn-secondary" :disabled="modalBusy" @click="closeModal">取消</button>
+          <button v-if="!loginOpen" type="button" class="btn btn-secondary" :autofocus="isDestructiveModal || undefined" :disabled="modalBusy" @click="closeModal">取消</button>
           <button type="submit" class="btn" :class="removeTasks.length || rssDeleteSource || watchDeleteSub ? 'btn-danger' : 'btn-primary'" :disabled="modalBusy || extractBusy || (newDownloadOpen && (connection !== 'online' || (entryMode === 'extract' && !selectedExtracted.length)))">
             <span v-if="modalBusy" class="spinner" />
             <span>{{ modalBusy ? '请稍候…' : loginOpen ? '连接服务' : newDownloadOpen ? (entryMode === 'extract' ? `下载所选 (${selectedExtracted.length})` : lines.length > 1 ? `添加 ${lines.length} 个下载` : '开始下载') : editTask ? '保存并继续' : rssEditorOpen ? (rssEditingSource ? '保存修改' : '添加订阅源') : watchEditorOpen ? (watchEditingSub ? '保存设置' : '添加追更') : rssDeleteSource || watchDeleteSub ? '确认删除' : '确认移除' }}</span>
